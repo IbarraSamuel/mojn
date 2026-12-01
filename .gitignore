@@ -1,0 +1,4 @@
+.pixi/
+package/
+*.mojoc
+.DS_Store
