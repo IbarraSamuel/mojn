@@ -28,6 +28,7 @@ Fast, RFC 8259 compliant flat-tape JSON parser, zero-copy views, and compile-tim
   - [Parsing Modes](#parsing-modes)
   - [Supported Serde Types](#supported-serde-types)
   - [Schema Annotations (`json_attr`)](#schema-annotations-json_attr)
+- [Python Package](#python-package)
 - [Benchmarks](#benchmarks)
 - [Development & Testing](#development--testing)
 - [Credits & Acknowledgments](#credits--acknowledgments)
@@ -563,6 +564,62 @@ pixi run precompile
 
 # Format Mojo sources and tests
 pixi run format
+
+# Build the Python CPython extension (`python/mojson/_mojson.so`)
+pixi run build-python
+
+# Run the Python pytest suite (builds via Hatchling & uv)
+pixi run test-python
+```
+
+---
+
+## Python Package
+
+`mojson` is also packaged as a root Python library backed by a native Mojo CPython extension (`python/mojson/_mojson.so`), built automatically via Hatchling (`hatch_build.py`).
+
+### Installation
+
+The Python package only requires **`mojo-compiler`** (installed from Modular's nightly wheel index):
+
+```bash
+# Install with pip (or uv pip install)
+python -m pip install . --extra-index-url https://whl.modular.com/nightly/simple/
+
+# Local development & pytest with uv
+uv sync --no-install-project --group dev --group test
+uv run --no-build-isolation --reinstall-package mojson --group dev --group test pytest
+
+# Build sdist and platform-tagged wheel
+uv build --no-build-isolation
+```
+
+### Python Quickstart
+
+```python
+import decimal
+import mojson
+
+# 1. Drop-in `json`-compatible API (accepts str, bytes, bytearray; GIL-released SIMD parsing)
+data = mojson.loads('{"title": "mojson", "price": 19.99}', parse_float=decimal.Decimal)
+cfg = mojson.load_file("config.json")  # zero-copy mmap in Mojo
+
+# 2. Lazy native document & views (O(1) lookups without materializing the full dict)
+doc = mojson.parse_file("config.json")
+port = doc["server"]["port"]                   # native int
+first_route = doc.at_pointer("/routes/0/path") # RFC 6901 JSON Pointer
+server_dict = doc["server"].to_dict()
+compact_json = doc.to_json()
+
+# 3. Zero-tape On-Demand RFC 6901 JSON Pointer query (Stage-1 fast skip, GIL released)
+user = mojson.query_pointer(b'{"users": [{"name": "alice"}, {"name": "bob"}]}', "/users/1/name")
+
+# 4. High-throughput SIMD serialization (`str`, UTF-8 `bytes`, or stream)
+text = mojson.dumps({"server": {"host": "127.0.0.1", "port": 8080}}, indent=2, sort_keys=True)
+raw_bytes = mojson.dumps_bytes({"ok": True})
+
+# 5. Fast RFC 8259 validation (100% Mojo, GIL released)
+mojson.validate(raw_bytes)
 ```
 
 ---

@@ -2,3 +2,14 @@
 package/
 *.mojoc
 .DS_Store
+
+# Python build & test artifacts
+.venv/
+dist/
+build/
+*.egg-info/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+python/mojson/_mojson.so
