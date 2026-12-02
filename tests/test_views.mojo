@@ -7,7 +7,7 @@ from std.testing import (
     assert_true,
 )
 
-from mojson import (
+from mojn import (
     JsonDocument,
     Kind,
     KindTag,
@@ -87,15 +87,15 @@ def test_eager_outlives_source_buffer() raises:
 
 
 def test_comptime_parsing() raises:
-    comptime EMBEDDED = '{"service":"mojson","workers":8}'
+    comptime EMBEDDED = '{"service":"mojn","workers":8}'
     comptime PARSED = try_parse_json[Mode.Eager](EMBEDDED)
     var doc = materialize[PARSED]().take()
-    assert_equal(doc["service"].as_str(), "mojson")
+    assert_equal(doc["service"].as_str(), "mojn")
     assert_equal(doc["workers"][Kind.Integer], 8)
 
 
 def test_mmap_parse_json_file() raises:
-    var tmp_path = "/tmp/mojson_test_mmap.json"
+    var tmp_path = "/tmp/mojn_test_mmap.json"
     with open(tmp_path, "w") as f:
         f.write('{"name":"optic","counts":[5,10,15]}')
 

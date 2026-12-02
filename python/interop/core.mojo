@@ -1,4 +1,4 @@
-"""CPython interoperability implementation for `mojson`."""
+"""CPython interoperability implementation for `mojn`."""
 
 from std.collections import Array, List, Optional, Span
 from std.ffi import _Global, c_char, c_int, c_long, c_size_t
@@ -12,14 +12,14 @@ from std.python._cpython import (
     PyTypeObjectPtr,
 )
 from std.python.bindings import PythonModuleBuilder
-from mojson import JsonDocument, Mode, open_cursor
-from mojson.mmap_file import MappedFile
-from mojson.tape.cursor import (
+from mojn import JsonDocument, Mode, open_cursor
+from mojn.mmap_file import MappedFile
+from mojn.tape.cursor import (
     _parse_pointer_index,
     _segment_has_tilde,
     _unescape_pointer_segment,
 )
-from mojson.tape.decode import (
+from mojn.tape.decode import (
     decode_float64,
     decode_float64_unchecked,
     decode_int64,
@@ -27,10 +27,10 @@ from mojson.tape.decode import (
     decode_string_unchecked,
     decode_uint64,
 )
-from mojson.tape.node import NO_NODE, Node, NodeFlags, NodeKind
-from mojson.tape.reader import MAX_JSON_DEPTH, parse_tape
-from mojson.types.ser import _JsonBuf, _write_node_as_json
-from mojson.types.store import _Store
+from mojn.tape.node import NO_NODE, Node, NodeFlags, NodeKind
+from mojn.tape.reader import MAX_JSON_DEPTH, parse_tape
+from mojn.types.ser import _JsonBuf, _write_node_as_json
+from mojn.types.store import _Store
 
 comptime _MAX_SER_DEPTH: Int = MAX_JSON_DEPTH
 comptime _FLAG_SORT_KEYS: Int = 1 << 0
@@ -175,7 +175,7 @@ def _init_py_cache() -> _PyCache:
 
 comptime _PY_CACHE = _Global[
     StorageType=_PyCache,
-    "MOJSON_PY_CAPI_CACHE",
+    "MOJN_PY_CAPI_CACHE",
     _init_py_cache,
 ]
 
@@ -2067,7 +2067,7 @@ def _register_bindings(mut mb: PythonModuleBuilder) raises:
     _ = _PY_CACHE.get_or_create_ptr()
 
     _ = (
-        mb.add_type[NativeDocument]("_mojson.NativeDocument")
+        mb.add_type[NativeDocument]("_mojn.NativeDocument")
         .def_method[NativeDocument.root_idx](
             "root_idx", "Return the root tape node index of the document."
         )

@@ -1,4 +1,4 @@
-# mojson
+# mojn
 
 Fast, RFC 8259 compliant flat-tape JSON parser, zero-copy views, and compile-time reflection serde library for Mojo.
 
@@ -80,7 +80,7 @@ Fast, RFC 8259 compliant flat-tape JSON parser, zero-copy views, and compile-tim
 
 ### Option 1: Pixi Git Dependency (Recommended)
 
-`mojson` is configured with `pixi-build-mojo` and can be added directly from GitHub in your project's `pixi.toml`:
+`mojn` is configured with `pixi-build-mojo` and can be added directly from GitHub in your project's `pixi.toml`:
 
 ```toml
 [workspace]
@@ -91,7 +91,7 @@ channel-priority = "disabled"
 
 [dependencies]
 mojo = "1.3.*"
-mojson = { git = "https://github.com/IbarraSamuel/mojson.git", branch = "main" }
+mojn = { git = "https://github.com/IbarraSamuel/mojn.git", branch = "main" }
 ```
 
 Or in `pyproject.toml`:
@@ -105,7 +105,7 @@ channel-priority = "disabled"
 
 [tool.pixi.dependencies]
 mojo = "1.3.*"
-mojson = { git = "https://github.com/IbarraSamuel/mojson.git", branch = "main" }
+mojn = { git = "https://github.com/IbarraSamuel/mojn.git", branch = "main" }
 ```
 
 Then install and run:
@@ -117,11 +117,11 @@ pixi run mojo run your_app.mojo
 
 ### Option 2: Local Path Dependency
 
-For local development alongside a checkout of `mojson`:
+For local development alongside a checkout of `mojn`:
 
 ```toml
 [dependencies]
-mojson = { path = "../mojson" }
+mojn = { path = "../mojn" }
 ```
 
 ### Option 3: Precompile `.mojoc` Manually
@@ -129,12 +129,12 @@ mojson = { path = "../mojson" }
 Clone the repository, precompile the package, and pass `-I` to `mojo`:
 
 ```bash
-git clone https://github.com/IbarraSamuel/mojson.git
-cd mojson
+git clone https://github.com/IbarraSamuel/mojn.git
+cd mojn
 pixi run precompile
-# Produces package/mojson.mojoc
+# Produces package/mojn.mojoc
 
-mojo run -I /path/to/mojson/package your_app.mojo
+mojo run -I /path/to/mojn/package your_app.mojo
 ```
 
 ---
@@ -142,7 +142,7 @@ mojo run -I /path/to/mojson/package your_app.mojo
 ## Quickstart
 
 ```mojo
-from mojson import Kind, from_json, json_attr, parse_json, to_json
+from mojn import Kind, from_json, json_attr, parse_json, to_json
 
 
 @__annotation(json_attr.camel_case)
@@ -175,7 +175,7 @@ def main() raises:
 Choose `Mode.Strict` (default) for validated zero-copy views, `Mode.Trusted` for maximum throughput on trusted input, or `Mode.Eager` when the parsed document must outlive the source buffer or when you want O(1) unescaped string views and pre-decoded 64-bit numbers.
 
 ```mojo
-from mojson import JsonDocument, Kind, Mode, parse_json
+from mojn import JsonDocument, Kind, Mode, parse_json
 
 
 def load_owned(var raw: String) raises -> JsonDocument[Mode.Eager]:
@@ -206,7 +206,7 @@ def main() raises:
 Missing keys and out-of-bounds indices propagate safely as `KindTag.Missing` instead of raising, so deep optional lookups never require nested `try` blocks.
 
 ```mojo
-from mojson import Kind, KindTag, Mode, parse_json
+from mojn import Kind, KindTag, Mode, parse_json
 
 
 def main() raises:
@@ -246,7 +246,7 @@ def main() raises:
 Parse JSON files directly from disk with zero intermediate file read copies:
 
 ```mojo
-from mojson import Kind, Mode, parse_json_file
+from mojn import Kind, Mode, parse_json_file
 
 
 def main() raises:
@@ -264,11 +264,11 @@ def main() raises:
 Parse embedded configuration or schema JSON at compile time using `try_parse_json[Mode.Eager]`:
 
 ```mojo
-from mojson import Kind, Mode, try_parse_json
+from mojn import Kind, Mode, try_parse_json
 
 
 def main() raises:
-    comptime EMBEDDED = '{"service":"mojson","workers":8}'
+    comptime EMBEDDED = '{"service":"mojn","workers":8}'
     comptime PARSED = try_parse_json[Mode.Eager](EMBEDDED)
 
     var doc = materialize[PARSED]().take()
@@ -280,7 +280,7 @@ def main() raises:
 All `try_*` functions return a linear `Result[T, Error]` that must be explicitly consumed (`.take()`, `.take_error()`, `.as_optional()`, `.or_else(...)`):
 
 ```mojo
-from mojson import try_from_json, try_parse_json
+from mojn import try_from_json, try_parse_json
 
 
 @fieldwise_init
@@ -309,7 +309,7 @@ Attach zero-cost compile-time metadata with `@__annotation(json_attr....)` to cu
 ```mojo
 from std.collections import Dict
 
-from mojson import from_json, json_attr, parse_json, to_json
+from mojn import from_json, json_attr, parse_json, to_json
 
 
 @__annotation(json_attr.camel_case, json_attr.deny_unknown_fields)
@@ -374,10 +374,10 @@ def main() raises:
 
 ### Enums, Unions, `OneOf` & Ad-Hoc `Variant`
 
-`mojson` supports fieldless `__enum`, untagged/internally tagged/adjacently tagged `__union`, `OneOf[*Ts]` struct fields, and ad-hoc `Variant` extraction from `Json` views:
+`mojn` supports fieldless `__enum`, untagged/internally tagged/adjacently tagged `__union`, `OneOf[*Ts]` struct fields, and ad-hoc `Variant` extraction from `Json` views:
 
 ```mojo
-from mojson import OneOf, from_json, json_attr, parse_json, to_json
+from mojn import OneOf, from_json, json_attr, parse_json, to_json
 
 
 @__annotation(json_attr.kebab_case)
@@ -451,7 +451,7 @@ def main() raises:
 ```mojo
 from std.collections import Array, Dict, Set
 
-from mojson import from_json, to_json, to_json_pretty, write_json, write_json_pretty
+from mojn import from_json, to_json, to_json_pretty, write_json, write_json_pretty
 
 
 def main() raises:
@@ -559,13 +559,13 @@ pixi run test-serde
 # Run throughput benchmarks
 pixi run bench
 
-# Precompile package/mojson.mojoc
+# Precompile package/mojn.mojoc
 pixi run precompile
 
 # Format Mojo sources and tests
 pixi run format
 
-# Build the Python CPython extension (`python/mojson/_mojson.so`)
+# Build the Python CPython extension (`python/mojn/_mojn.so`)
 pixi run build-python
 
 # Run the Python pytest suite (builds via Hatchling & uv)
@@ -576,21 +576,24 @@ pixi run test-python
 
 ## Python Package
 
-`mojson` is also packaged as a root Python library backed by a native Mojo CPython extension (`python/mojson/_mojson.so`), built automatically via Hatchling (`hatch_build.py`).
+`mojn` is also packaged as a root Python library backed by a native Mojo CPython extension (`python/mojn/_mojn.so`), built automatically via Hatchling (`hatch_build.py`).
 
 ### Installation
 
-The Python package only requires **`mojo-compiler`** (installed from Modular's nightly wheel index):
+While `mojn` tracks Mojo `1.3` nightly, installing the Python package pulls **`mojo-compiler`** from Modular's nightly wheel index:
 
 ```bash
-# Install with pip (or uv pip install)
-python -m pip install . --extra-index-url https://whl.modular.com/nightly/simple/
+# Install from PyPI with pip
+python -m pip install mojn --extra-index-url https://whl.modular.com/nightly/simple/ --pre
+
+# Or install with uv
+uv pip install mojn --extra-index-url https://whl.modular.com/nightly/simple/ --index-strategy unsafe-best-match --prerelease=allow
 
 # Local development & pytest with uv
 uv sync --no-install-project --group dev --group test
-uv run --no-build-isolation --reinstall-package mojson --group dev --group test pytest
+uv run --no-build-isolation --reinstall-package mojn --group dev --group test pytest
 
-# Build sdist and platform-tagged wheel
+# Build sdist and portable platform-tagged wheel locally
 uv build --no-build-isolation
 ```
 
@@ -598,35 +601,35 @@ uv build --no-build-isolation
 
 ```python
 import decimal
-import mojson
+import mojn
 
 # 1. Drop-in `json`-compatible API (accepts str, bytes, bytearray; GIL-released SIMD parsing)
-data = mojson.loads('{"title": "mojson", "price": 19.99}', parse_float=decimal.Decimal)
-cfg = mojson.load_file("config.json")  # zero-copy mmap in Mojo
+data = mojn.loads('{"title": "mojn", "price": 19.99}', parse_float=decimal.Decimal)
+cfg = mojn.load_file("config.json")  # zero-copy mmap in Mojo
 
 # 2. Lazy native document & views (O(1) lookups without materializing the full dict)
-doc = mojson.parse_file("config.json")
+doc = mojn.parse_file("config.json")
 port = doc["server"]["port"]                   # native int
 first_route = doc.at_pointer("/routes/0/path") # RFC 6901 JSON Pointer
 server_dict = doc["server"].to_dict()
 compact_json = doc.to_json()
 
 # 3. Zero-tape On-Demand RFC 6901 JSON Pointer query (Stage-1 fast skip, GIL released)
-user = mojson.query_pointer(b'{"users": [{"name": "alice"}, {"name": "bob"}]}', "/users/1/name")
+user = mojn.query_pointer(b'{"users": [{"name": "alice"}, {"name": "bob"}]}', "/users/1/name")
 
 # 4. High-throughput SIMD serialization (`str`, UTF-8 `bytes`, or stream)
-text = mojson.dumps({"server": {"host": "127.0.0.1", "port": 8080}}, indent=2, sort_keys=True)
-raw_bytes = mojson.dumps_bytes({"ok": True})
+text = mojn.dumps({"server": {"host": "127.0.0.1", "port": 8080}}, indent=2, sort_keys=True)
+raw_bytes = mojn.dumps_bytes({"ok": True})
 
 # 5. Fast RFC 8259 validation (100% Mojo, GIL released)
-mojson.validate(raw_bytes)
+mojn.validate(raw_bytes)
 ```
 
 ---
 
 ## Credits & Acknowledgments
 
-`mojson` builds on published algorithms and techniques pioneered by the high-performance JSON and parsing community:
+`mojn` builds on published algorithms and techniques pioneered by the high-performance JSON and parsing community:
 
 - **[simdjson](https://github.com/simdjson/simdjson) & [simdutf](https://github.com/simdutf/simdutf)** *(Geoff Langdale, Daniel Lemire, John Keiser — Apache-2.0)*: 64-byte SIMD Stage-1 structural indexing, odd-backslash parity escape masking, carryless-multiply (`pmull64`/`pclmulqdq`) quote-interior masking, vectorized Keiser-Lemire UTF-8 validation, On-Demand cursor architecture, and 64-byte SIMD padding.
 - **[fast_float](https://github.com/fastfloat/fast_float)** *(Daniel Lemire, Michael Eisel, Noble Mushtak — Apache-2.0 / MIT / BSL-1.0)* & **William D. Clinger** *(PLDI 1990)*: Clinger fast path, Eisel-Lemire + Mushtak-Lemire 128-bit truncated power-of-5 binary64 parsing, and SWAR 4/8-digit decimal parsing *(Johnny Lee & Daniel Lemire)*.

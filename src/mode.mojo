@@ -1,4 +1,4 @@
-"""Parsing and access modes for `mojson`."""
+"""Parsing and access modes for `mojn`."""
 
 from std.builtin.enum_like import EnumLike
 from std.builtin.variadics import ParameterList, TypeList

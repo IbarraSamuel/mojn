@@ -250,12 +250,12 @@ struct _Content(Deinitable, ImplicitlyCopyable):
 
 
 struct json_attr:
-    """Compile-time schema annotations for `mojson` reflection (`take[T]()`, `from_json[T]()`, `to_json()`).
+    """Compile-time schema annotations for `mojn` reflection (`take[T]()`, `from_json[T]()`, `to_json()`).
 
     Attach to structs, struct fields, `__enum`s, or `__union`s via `@__annotation(...)`:
 
     ```mojo
-    from mojson import json_attr, from_json, to_json
+    from mojn import json_attr, from_json, to_json
 
     @__annotation(json_attr.camel_case, json_attr.deny_unknown_fields)
     @fieldwise_init

@@ -12,4 +12,4 @@ __pycache__/
 *.py[cod]
 .pytest_cache/
 .ruff_cache/
-python/mojson/_mojson.so
+python/mojn/_mojn.so

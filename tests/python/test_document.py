@@ -7,11 +7,11 @@ from pathlib import Path
 
 import pytest
 
-import mojson
+import mojn
 
 SAMPLE = json.dumps(
     {
-        "title": "mojson",
+        "title": "mojn",
         "count": 7,
         "u64": 18446744073709551615,
         "pi": 3.5,
@@ -32,15 +32,15 @@ SAMPLE = json.dumps(
 
 
 def test_parse_lazy_document_and_views() -> None:
-    doc = mojson.parse(SAMPLE)
-    assert isinstance(doc, mojson.JsonDocument)
+    doc = mojn.parse(SAMPLE)
+    assert isinstance(doc, mojn.JsonDocument)
     assert doc.kind == "object"
     assert len(doc) == 9
     assert bool(doc) is True
     assert "server" in doc
     assert "missing" not in doc
 
-    assert doc["title"] == "mojson"
+    assert doc["title"] == "mojn"
     assert doc["count"] == 7
     assert doc["u64"] == 18446744073709551615
     assert doc["pi"] == 3.5
@@ -48,7 +48,7 @@ def test_parse_lazy_document_and_views() -> None:
     assert doc["nothing"] is None
 
     server = doc["server"]
-    assert isinstance(server, mojson.JsonView)
+    assert isinstance(server, mojn.JsonView)
     assert server.kind == "object"
     assert server["host"] == "0.0.0.0"
     assert server["port"] == 8443
@@ -59,7 +59,7 @@ def test_parse_lazy_document_and_views() -> None:
     assert server == {"host": "0.0.0.0", "port": 8443, "ports": [80, 443, 8443]}
 
     routes = doc["routes"]
-    assert isinstance(routes, mojson.JsonView)
+    assert isinstance(routes, mojn.JsonView)
     assert routes.kind == "array"
     assert len(routes) == 2
     assert routes[0]["path"] == "/health"
@@ -73,9 +73,9 @@ def test_parse_lazy_document_and_views() -> None:
 
     # Explicit scalar view
     title_view = doc.view("title")
-    assert isinstance(title_view, mojson.JsonView)
+    assert isinstance(title_view, mojn.JsonView)
     assert title_view.kind == "string"
-    assert title_view.value == "mojson"
+    assert title_view.value == "mojn"
     assert bool(title_view) is True
 
     null_view = doc.view("nothing")
@@ -88,11 +88,11 @@ def test_parse_lazy_document_and_views() -> None:
     assert doc.at_pointer("/server/ports/2") == 8443
     assert doc.at_pointer("/routes/1/tags/0") == "core"
     assert doc.at_pointer("/a~1b/c~0d") == "escaped-pointer"
-    assert isinstance(doc.view_pointer("/server/port"), mojson.JsonView)
+    assert isinstance(doc.view_pointer("/server/port"), mojn.JsonView)
     assert doc.view_pointer("/server/port").value == 8443
 
     # Full materialization & direct Mojo serialization parity
-    assert doc.to_dict() == mojson.loads(SAMPLE)
+    assert doc.to_dict() == mojn.loads(SAMPLE)
     assert json.loads(doc.to_json()) == json.loads(SAMPLE)
     assert json.loads(server.to_json()) == server.to_dict()
 
@@ -101,7 +101,7 @@ def test_parse_wide_object_and_slotted_array() -> None:
     """Exercise KeyIndex (> 8 keys) and SLOTTED array (> 8 nested elements)."""
     wide = {f"key_{i}": i for i in range(64)}
     wide["nested_arr"] = [{"idx": i} for i in range(25)]
-    doc = mojson.parse(json.dumps(wide))
+    doc = mojn.parse(json.dumps(wide))
     assert len(doc) == 65
     assert doc["key_0"] == 0
     assert doc["key_63"] == 63
@@ -112,16 +112,16 @@ def test_parse_wide_object_and_slotted_array() -> None:
 
 
 def test_parse_root_array_and_scalars() -> None:
-    arr_doc = mojson.parse("[10, 20, 30]")
+    arr_doc = mojn.parse("[10, 20, 30]")
     assert arr_doc.kind == "array"
     assert len(arr_doc) == 3
     assert arr_doc[1] == 20
     assert arr_doc.to_list() == [10, 20, 30]
 
-    empty_arr = mojson.parse("[]")
+    empty_arr = mojn.parse("[]")
     assert bool(empty_arr) is False
 
-    scalar_doc = mojson.parse('"hello"')
+    scalar_doc = mojn.parse('"hello"')
     assert scalar_doc.kind == "string"
     assert scalar_doc.value == "hello"
     assert scalar_doc.to_json() == '"hello"'
@@ -130,15 +130,15 @@ def test_parse_root_array_and_scalars() -> None:
 def test_parse_file_lazy(tmp_path: Path) -> None:
     p = tmp_path / "app.json"
     p.write_text(SAMPLE, encoding="utf-8")
-    doc = mojson.parse_file(p)
+    doc = mojn.parse_file(p)
     assert doc["server"]["port"] == 8443
     assert doc["routes"][1]["auth"] is True
     with pytest.raises(OSError):
-        mojson.parse_file(tmp_path / "missing.json")
+        mojn.parse_file(tmp_path / "missing.json")
 
 
 def test_view_errors() -> None:
-    doc = mojson.parse('{"a": [1, 2], "b": "hi"}')
+    doc = mojn.parse('{"a": [1, 2], "b": "hi"}')
     with pytest.raises(KeyError):
         _ = doc["nope"]
     with pytest.raises(IndexError):
@@ -151,5 +151,5 @@ def test_view_errors() -> None:
         doc.at_pointer("/a/99")
     with pytest.raises(ValueError):
         doc.at_pointer("no_leading_slash")
-    with pytest.raises(mojson.JSONDecodeError):
-        mojson.parse('{"a": [unterminated')
+    with pytest.raises(mojn.JSONDecodeError):
+        mojn.parse('{"a": [unterminated')

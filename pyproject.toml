@@ -1,25 +1,53 @@
 [project]
-name = "mojson"
+name = "mojn"
 version = "0.1.0"
 description = "Fast, RFC 8259 compliant flat-tape JSON parser, lazy view, and SIMD serializer for Mojo and Python."
 readme = "README.md"
 license = "MIT"
+license-files = ["LICENSE", "THIRD_PARTY_NOTICES.md"]
 authors = [{ name = "Samuel Ibarra", email = "ing.samuelibarra@gmail.com" }]
 requires-python = ">=3.13"
-dependencies = [
-    "mojo-compiler>=1.2.0,<2.0.0",
+keywords = [
+    "json",
+    "simd",
+    "parser",
+    "serializer",
+    "mojo",
+    "rfc8259",
+    "json-pointer",
 ]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: MacOS",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Topic :: Software Development :: Libraries",
+    "Typing :: Typed",
+]
+dependencies = [
+    "mojo-compiler>=1.3.0.dev2026120205,<2.0.0",
+]
+
+[project.urls]
+Homepage = "https://github.com/IbarraSamuel/mojn"
+Repository = "https://github.com/IbarraSamuel/mojn"
+Issues = "https://github.com/IbarraSamuel/mojn/issues"
+Changelog = "https://github.com/IbarraSamuel/mojn/blob/main/CHANGELOG.md"
 
 [project.optional-dependencies]
 mojo = [
-    "mojo>=1.2.0,<2.0.0",
+    "mojo>=1.3.0.dev2026120205,<2.0.0",
 ]
 
 [build-system]
 requires = [
     "hatchling>=1.26",
     "packaging",
-    "mojo-compiler>=1.2.0,<2.0.0",
+    "mojo-compiler>=1.3.0.dev2026120205,<2.0.0",
 ]
 build-backend = "hatchling.build"
 
@@ -35,20 +63,21 @@ mojo = { index = "modular-nightly" }
 path = "hatch_build.py"
 
 [tool.hatch.build.targets.wheel]
-packages = ["python/mojson"]
+packages = ["python/mojn"]
 
 [tool.hatch.build.targets.sdist]
 include = [
     "/pyproject.toml",
     "/hatch_build.py",
     "/README.md",
+    "/CHANGELOG.md",
     "/LICENSE",
     "/THIRD_PARTY_NOTICES.md",
     "/src/**",
     "/python/**",
 ]
 exclude = [
-    "/python/mojson/_mojson.so",
+    "/python/mojn/_mojn.so",
     "**/__pycache__",
     "**/*.mojoc",
 ]
@@ -66,14 +95,14 @@ testpaths = ["tests/python"]
 [tool.pixi.workspace]
 authors = ["Samuel Ibarra <ing.samuelibarra@gmail.com>"]
 channels = ["https://prefix.dev/max-nightly", "https://prefix.dev/conda-forge"]
-name = "mojson"
+name = "mojn"
 platforms = ["linux-64", "osx-arm64"]
 version = "0.1.0"
 preview = ["pixi-build"]
 channel-priority = "disabled"
 
 [tool.pixi.package]
-name = "mojson"
+name = "mojn"
 version = "0.1.0"
 description = "Fast, RFC 8259 compliant flat-tape JSON parser, zero-copy view, and reflection serde library for Mojo."
 
@@ -96,7 +125,7 @@ mojo = "1.3.*"
 default = { features = ["core"], no-default-feature = true, solve-group = "default" }
 
 [tool.pixi.feature.core.tasks]
-precompile = "mkdir -p package && mojo precompile src/ -o package/mojson.mojoc"
+precompile = "mkdir -p package && mojo precompile src/ -o package/mojn.mojoc"
 format = "mojo format src/ tests/ python/interop/"
 
 test-parsing = { cmd = "mojo run -I package tests/test_parsing.mojo", depends-on = ["precompile"] }
@@ -105,8 +134,8 @@ test-serde = { cmd = "mojo run -I package tests/test_serde.mojo", depends-on = [
 bench = { cmd = "mojo run -I package tests/bench_json.mojo", depends-on = ["precompile"] }
 
 # Python extension build & test tasks
-build-python = "python -c \"import os, subprocess, sys, tempfile; tmp = tempfile.mkdtemp(prefix='mojson_py_'); subprocess.run(['mojo', 'precompile', 'src/', '-o', os.path.join(tmp, 'mojson.mojoc')], check=True); sys.exit(subprocess.call(['mojo', 'build', '-I', tmp, '-I', 'python', 'python/interop/entry.mojo', '--emit', 'shared-lib', '-o', 'python/mojson/_mojson.so']))\""
-test-python = "python -c \"import subprocess, sys; sys.exit(subprocess.call(['uv', 'sync', '--no-install-project', '--group', 'dev', '--group', 'test']) or subprocess.call(['uv', 'run', '--no-build-isolation', '--reinstall-package', 'mojson', '--group', 'dev', '--group', 'test', 'pytest']))\""
+build-python = "python -c \"import os, subprocess, sys, tempfile; tmp = tempfile.mkdtemp(prefix='mojn_py_'); subprocess.run(['mojo', 'precompile', 'src/', '-o', os.path.join(tmp, 'mojn.mojoc')], check=True); sys.exit(subprocess.call(['mojo', 'build', '-I', tmp, '-I', 'python', 'python/interop/entry.mojo', '--emit', 'shared-lib', '-o', 'python/mojn/_mojn.so']))\""
+test-python = "python -c \"import subprocess, sys; sys.exit(subprocess.call(['uv', 'sync', '--no-install-project', '--group', 'dev', '--group', 'test']) or subprocess.call(['uv', 'run', '--no-build-isolation', '--reinstall-package', 'mojn', '--group', 'dev', '--group', 'test', 'pytest']))\""
 
 tests = { depends-on = [
     "test-parsing",

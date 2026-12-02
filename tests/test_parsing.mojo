@@ -8,7 +8,7 @@ from std.testing import (
     assert_true,
 )
 
-from mojson import (
+from mojn import (
     CursorParser,
     JsonParser,
     Kind,

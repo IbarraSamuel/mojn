@@ -9,7 +9,7 @@ from std.testing import (
     assert_true,
 )
 
-from mojson import (
+from mojn import (
     OneOf,
     from_json,
     json_attr,

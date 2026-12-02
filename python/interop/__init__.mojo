@@ -1,1 +1,1 @@
-"""CPython interoperability package for `mojson`."""
+"""CPython interoperability package for `mojn`."""

@@ -1,8 +1,8 @@
-"""Throughput benchmarks for `mojson` parsing modes, lookup, direct `from_json`, and `to_json`."""
+"""Throughput benchmarks for `mojn` parsing modes, lookup, direct `from_json`, and `to_json`."""
 
 from std.time import perf_counter_ns
 
-from mojson import Kind, Mode, from_json, parse_json, to_json
+from mojn import Kind, Mode, from_json, parse_json, to_json
 
 
 @fieldwise_init

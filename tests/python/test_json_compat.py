@@ -9,7 +9,7 @@ from pathlib import Path
 
 import pytest
 
-import mojson
+import mojn
 
 
 def test_loads_basic_types_and_stdlib_parity() -> None:
@@ -28,7 +28,7 @@ def test_loads_basic_types_and_stdlib_parity() -> None:
         "big_neg": -99999999999999999999999999999999999999999,
         "pi": 3.141592653589793,
         "sci": -1.25e-10,
-        "plain_str": "mojson",
+        "plain_str": "mojn",
         "escaped": "line1\nline2\t\"quoted\"\\\/ \b\f\r \u00e9 \uD83D\uDE80",
         "unicode": "café 日本語 🚀",
         "empty_obj": {},
@@ -38,7 +38,7 @@ def test_loads_basic_types_and_stdlib_parity() -> None:
         }
     }
     """
-    got = mojson.loads(src)
+    got = mojn.loads(src)
     expected = json.loads(src)
     assert got == expected
     assert isinstance(got["big_pos"], int)
@@ -60,19 +60,19 @@ def test_loads_top_level_scalars_and_arrays() -> None:
         "{}",
         "[]",
     ]:
-        assert mojson.loads(raw) == json.loads(raw)
+        assert mojn.loads(raw) == json.loads(raw)
 
 
 def test_loads_bytes_and_bytearray() -> None:
-    raw = '{"name": "mojson 🚀", "nums": [1, 2, 3]}'.encode("utf-8")
-    expected = {"name": "mojson 🚀", "nums": [1, 2, 3]}
-    assert mojson.loads(raw) == expected
-    assert mojson.loads(bytearray(raw)) == expected
+    raw = '{"name": "mojn 🚀", "nums": [1, 2, 3]}'.encode("utf-8")
+    expected = {"name": "mojn 🚀", "nums": [1, 2, 3]}
+    assert mojn.loads(raw) == expected
+    assert mojn.loads(bytearray(raw)) == expected
 
 
 def test_loads_parse_float_and_parse_int() -> None:
     src = '{"price": 19.99, "count": 42, "items": [0.1, 0.2, 100]}'
-    got = mojson.loads(src, parse_float=decimal.Decimal, parse_int=lambda s: int(s) * 2)
+    got = mojn.loads(src, parse_float=decimal.Decimal, parse_int=lambda s: int(s) * 2)
     assert got["price"] == decimal.Decimal("19.99")
     assert isinstance(got["price"], decimal.Decimal)
     assert got["count"] == 84
@@ -84,34 +84,34 @@ def test_loads_parse_float_and_parse_int() -> None:
         raise RuntimeError(msg)
 
     with pytest.raises(RuntimeError, match="boom:19.99"):
-        mojson.loads(src, parse_float=bad_cb)
+        mojn.loads(src, parse_float=bad_cb)
 
 
 def test_loads_trusted_mode() -> None:
     src = '{"host": "localhost", "port": 9000, "ratio": 0.75, "tags": ["a", "b"]}'
     expected = {"host": "localhost", "port": 9000, "ratio": 0.75, "tags": ["a", "b"]}
-    assert mojson.loads(src, mode="trusted") == expected
+    assert mojn.loads(src, mode="trusted") == expected
     with pytest.raises(ValueError, match="mode"):
-        mojson.loads(src, mode="invalid")  # type: ignore[arg-type]
+        mojn.loads(src, mode="invalid")  # type: ignore[arg-type]
 
 
 def test_loads_type_errors() -> None:
     with pytest.raises(TypeError):
-        mojson.loads(123)  # type: ignore[arg-type]
+        mojn.loads(123)  # type: ignore[arg-type]
 
 
 def test_load_binary_and_text_streams() -> None:
     src = '{"k": "v", "a": {"b": [1, 2, 3]}}'
     expected = {"k": "v", "a": {"b": [1, 2, 3]}}
-    assert mojson.load(io.BytesIO(src.encode("utf-8"))) == expected
-    assert mojson.load(io.StringIO(src)) == expected
+    assert mojn.load(io.BytesIO(src.encode("utf-8"))) == expected
+    assert mojn.load(io.StringIO(src)) == expected
 
     class BadStream:
         def read(self) -> int:
             return 42
 
     with pytest.raises(TypeError):
-        mojson.load(BadStream())  # type: ignore[arg-type]
+        mojn.load(BadStream())  # type: ignore[arg-type]
 
 
 def test_load_file_mmap(tmp_path: Path) -> None:
@@ -119,18 +119,18 @@ def test_load_file_mmap(tmp_path: Path) -> None:
     data = {"service": "edge", "limits": {"max_conns": 1024}, "enabled": True}
     p.write_text(json.dumps(data), encoding="utf-8")
 
-    assert mojson.load_file(p) == data
-    assert mojson.load_file(str(p), mode="trusted") == data
-    assert mojson.load_file(p, parse_int=str)["limits"]["max_conns"] == "1024"
+    assert mojn.load_file(p) == data
+    assert mojn.load_file(str(p), mode="trusted") == data
+    assert mojn.load_file(p, parse_int=str)["limits"]["max_conns"] == "1024"
 
     with pytest.raises(OSError):
-        mojson.load_file(tmp_path / "does_not_exist.json")
+        mojn.load_file(tmp_path / "does_not_exist.json")
 
 
 def test_decode_error_subclasses_value_error_and_rfc8259_rejections() -> None:
-    assert issubclass(mojson.JSONDecodeError, ValueError)
-    with pytest.raises(mojson.JSONDecodeError) as exc_info:
-        mojson.loads('{\n  "a": 1,\n  "b": invalid\n}')
+    assert issubclass(mojn.JSONDecodeError, ValueError)
+    with pytest.raises(mojn.JSONDecodeError) as exc_info:
+        mojn.loads('{\n  "a": 1,\n  "b": invalid\n}')
     err = exc_info.value
     assert isinstance(err, ValueError)
     assert err.lineno == 3
@@ -160,8 +160,8 @@ def test_decode_error_subclasses_value_error_and_rfc8259_rejections() -> None:
         "[" * 600 + "]" * 600,
     ]
     for bad in invalid_inputs:
-        with pytest.raises(mojson.JSONDecodeError):
-            mojson.loads(bad)
+        with pytest.raises(mojn.JSONDecodeError):
+            mojn.loads(bad)
 
 
 def test_large_document_simd_stage1_path() -> None:
@@ -181,5 +181,5 @@ def test_large_document_simd_stage1_path() -> None:
     }
     raw = json.dumps(payload)
     assert len(raw) > 10_000
-    assert mojson.loads(raw) == payload
-    assert mojson.loads(raw.encode("utf-8"), mode="trusted") == payload
+    assert mojn.loads(raw) == payload
+    assert mojn.loads(raw.encode("utf-8"), mode="trusted") == payload

@@ -10,9 +10,16 @@ from collections.abc import (
     Mapping,
     Sequence,
 )
+from importlib.metadata import PackageNotFoundError
+from importlib.metadata import version as _pkg_version
 from typing import IO, Any, Literal, overload
 
-from . import _mojson
+from . import _mojn
+
+try:
+    __version__ = _pkg_version("mojn")
+except PackageNotFoundError:  # pragma: no cover - direct source tree import
+    __version__ = "0.1.0"
 
 type ParseMode = Literal["strict", "trusted"]
 
@@ -60,7 +67,7 @@ class JSONDecodeError(ValueError):
         super().__init__(msg)
 
 
-_mojson._set_decode_error_type(JSONDecodeError)
+_mojn._set_decode_error_type(JSONDecodeError)
 
 
 # --- Lazy native view & document wrappers ---
@@ -79,10 +86,10 @@ class JsonView:
 
     __slots__ = ("_doc", "_node_idx")
 
-    _doc: _mojson.NativeDocument
+    _doc: _mojn.NativeDocument
     _node_idx: int
 
-    def __init__(self, doc: _mojson.NativeDocument, node_idx: int) -> None:
+    def __init__(self, doc: _mojn.NativeDocument, node_idx: int) -> None:
         self._doc = doc
         self._node_idx = node_idx
 
@@ -261,7 +268,7 @@ class JsonDocument(JsonView):
 
     __slots__ = ()
 
-    def __init__(self, doc: _mojson.NativeDocument) -> None:
+    def __init__(self, doc: _mojn.NativeDocument) -> None:
         super().__init__(doc, doc.root_idx())
 
     def __repr__(self) -> str:
@@ -289,7 +296,7 @@ def loads(
     """
     pf = None if (parse_float is None or parse_float is float) else parse_float
     pi = None if (parse_int is None or parse_int is int) else parse_int
-    return _mojson.loads(s, pf, pi, mode)
+    return _mojn.loads(s, pf, pi, mode)
 
 
 def load(
@@ -319,24 +326,24 @@ def load_file(
     """Memory-map and parse a JSON file directly in Mojo into native Python objects."""
     pf = None if (parse_float is None or parse_float is float) else parse_float
     pi = None if (parse_int is None or parse_int is int) else parse_int
-    return _mojson.load_file(os.fspath(path), pf, pi, mode)
+    return _mojn.load_file(os.fspath(path), pf, pi, mode)
 
 
 def parse(s: str | bytes | bytearray, /) -> JsonDocument:
     """Parse RFC 8259 JSON input into a lazy native `JsonDocument` with O(1) lookups."""
-    return JsonDocument(_mojson.parse(s))
+    return JsonDocument(_mojn.parse(s))
 
 
 def parse_file(path: str | os.PathLike[str], /) -> JsonDocument:
     """Memory-map and parse a JSON file into a lazy native `JsonDocument`."""
-    return JsonDocument(_mojson.parse_file(os.fspath(path)))
+    return JsonDocument(_mojn.parse_file(os.fspath(path)))
 
 
 def validate(
     s: str | bytes | bytearray, /, *, mode: ParseMode = "strict"
 ) -> None:
     """Validate RFC 8259 JSON input in Mojo with the GIL released; raises `JSONDecodeError` on error."""
-    _mojson.validate(s, mode)
+    _mojn.validate(s, mode)
 
 
 def query_pointer(
@@ -352,7 +359,7 @@ def query_pointer(
     for skipped fields. Raises `KeyError` if the path does not exist, `ValueError` on
     invalid pointer syntax, and `JSONDecodeError` on invalid JSON.
     """
-    return _mojson.query_pointer(s, pointer, mode)
+    return _mojn.query_pointer(s, pointer, mode)
 
 
 def _pack_dumps_flags(
@@ -386,7 +393,7 @@ def dumps(
     flags = _pack_dumps_flags(
         sort_keys=sort_keys, ensure_ascii=ensure_ascii, allow_nan=allow_nan
     )
-    return _mojson.dumps(obj, indent, flags, default)
+    return _mojn.dumps(obj, indent, flags, default)
 
 
 def dumps_bytes(
@@ -407,7 +414,7 @@ def dumps_bytes(
     flags = _pack_dumps_flags(
         sort_keys=sort_keys, ensure_ascii=ensure_ascii, allow_nan=allow_nan
     )
-    return _mojson.dumps_bytes(obj, indent, flags, default)
+    return _mojn.dumps_bytes(obj, indent, flags, default)
 
 
 def dump(
@@ -441,6 +448,7 @@ __all__ = [
     "JsonDocument",
     "JsonView",
     "ParseMode",
+    "__version__",
     "dump",
     "dumps",
     "dumps_bytes",
