@@ -492,11 +492,26 @@ struct _DirectReader[origin: ImmOrigin](Movable):
                 var b = ptr[unsafe_offset=p]
                 if b == Byte(ord('"')):
                     self.pos = p + 1
-                    return String(
-                        StringSpan(
-                            unsafe_from_utf8=Span(unsafe_ptr=dst, length=op)
+                    var result: String
+                    if using_spill:
+                        result = String(
+                            StringSpan(
+                                unsafe_from_utf8=Span(
+                                    unsafe_ptr=spill.unsafe_ptr(), length=op
+                                )
+                            )
                         )
-                    )
+                    else:
+                        result = String(
+                            StringSpan(
+                                unsafe_from_utf8=Span(
+                                    unsafe_ptr=sbuf.unsafe_ptr(), length=op
+                                )
+                            )
+                        )
+                    _ = spill^
+                    _ = sbuf
+                    return result^
                 if b == Byte(ord("\\")):
                     break
                 if b < Byte(0x20):

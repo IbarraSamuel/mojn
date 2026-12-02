@@ -414,6 +414,7 @@ def _py_big_int_from_span(
         None,
         c_int(10),
     )
+    _ = s^
     if not ptr:
         raise Error("PYERR")
     return PythonObject(from_owned=ptr)
@@ -2053,7 +2054,9 @@ def py_dumps_bytes(
     var out = String(capacity_bytes=256)
     if _dumps_to_string(obj, indent_obj, flags_obj, default_fn, out) != 0:
         return PythonObject(from_owned=PyObjectPtr())
-    return _py_bytes_from_span(out.as_bytes(), cache)
+    var res = _py_bytes_from_span(out.as_bytes(), cache)
+    _ = out^
+    return res^
 
 
 # --- Module builder registration ---
