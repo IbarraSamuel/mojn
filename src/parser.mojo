@@ -8,7 +8,7 @@ from .mmap_file import MappedFile
 from .mode import Mode
 from .result import Result
 from .tape.reader import parse_tape
-from .types.document import JsonDocument, _materialize_eager
+from .types.document import JsonDocument
 from .types.kind import KindTag, _Kind
 from .types.store import _Store
 from .types.view import (
@@ -33,7 +33,7 @@ def try_parse_json[
     var tape_res = parse_tape[strict](data)
     if tape_res.is_err():
         return .Err(tape_res^.unsafe_take_error())
-    var nodes, key_index, array_slots, root_idx = (
+    var nodes, key_index, _, array_slots, root_idx = (
         tape_res^.unsafe_take_value().into_parts()
     )
     var store = _Store(key_index^, array_slots^)
@@ -45,12 +45,20 @@ def try_parse_json[
 ](data: Span[Byte, _]) -> Result[
     JsonDocument[Mode.Eager, ImmUntrackedOrigin]
 ] where (mode == Mode.Eager):
-    """Parse JSON bytes strictly and materialize an owned `Mode.Eager` document.
+    """Parse JSON bytes strictly and materialize an owned `Mode.Eager` document in one pass.
     """
-    var tape_res = parse_tape[True](data)
+    var tape_res = parse_tape[True, True](data)
     if tape_res.is_err():
         return .Err(tape_res^.unsafe_take_error())
-    return .Ok(_materialize_eager(data, tape_res^.unsafe_take_value()))
+    var nodes, key_index, arena, array_slots, root_idx = (
+        tape_res^.unsafe_take_value().into_parts()
+    )
+    var store = _Store(key_index^, arena^, array_slots^)
+    return .Ok(
+        JsonDocument[Mode.Eager, ImmUntrackedOrigin](
+            Span[Byte, ImmUntrackedOrigin](), nodes^, store^, root_idx
+        )
+    )
 
 
 def try_parse_json[
@@ -247,10 +255,16 @@ def parse_json_file[
         length=len(mf),
     )
     comptime if case .Eager = mode:
-        var res = parse_tape[True](raw)
+        var res = parse_tape[True, True](raw)
         if res.is_err():
             raise res^.unsafe_take_error()
-        var doc = _materialize_eager(raw, res^.unsafe_take_value())
+        var nodes, key_index, arena, array_slots, root_idx = (
+            res^.unsafe_take_value().into_parts()
+        )
+        var store = _Store(key_index^, arena^, array_slots^)
+        var doc = JsonDocument[Mode.Eager, ImmUntrackedOrigin](
+            Span[Byte, ImmUntrackedOrigin](), nodes^, store^, root_idx
+        )
         mf.close()
         return JsonFile[mode](
             rebind_var[JsonDocument[mode, ImmUntrackedOrigin]](doc^),
@@ -261,7 +275,7 @@ def parse_json_file[
         var res = parse_tape[strict](raw)
         if res.is_err():
             raise res^.unsafe_take_error()
-        var nodes, key_index, array_slots, root_idx = (
+        var nodes, key_index, _, array_slots, root_idx = (
             res^.unsafe_take_value().into_parts()
         )
         var store = _Store(key_index^, array_slots^)

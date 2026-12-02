@@ -1,9 +1,20 @@
-"""Single-pass iterative flat-tape RFC 8259 JSON parser with cold `line:col` errors."""
+"""Single-pass iterative flat-tape RFC 8259 JSON parser with cold `line:col` errors.
+
+Supports both lazy borrowed tapes (`eager=False`) and single-pass owned
+materialization (`eager=True`) directly into a contiguous string arena with
+inline 64-bit decoded scalars.
+"""
 
 from std.collections import List, Span
-from std.memory import ImmPointer
+from std.memory import ImmPointer, MutPointer, Pointer, bitcast, unsafe_memcpy
 
 from ..result import Result
+from .decode import (
+    decode_int64,
+    decode_string_to_buf_unchecked,
+    decode_uint64,
+)
+from .fast_float import parse_float64_at
 from .key_index import KeyIndex
 from .lexer import is_valid_utf8_fast, scan_number, scan_string, skip_ws
 from .node import KeySeg, NO_NODE, Node, NodeFlags, NodeKind
@@ -17,6 +28,7 @@ struct _ParsedTape(Movable):
 
     var nodes: List[Node]
     var key_index: KeyIndex
+    var arena: List[Byte]
     var array_slots: List[UInt32]
     var root_idx: UInt32
 
@@ -24,20 +36,23 @@ struct _ParsedTape(Movable):
         out self,
         var nodes: List[Node],
         var key_index: KeyIndex,
+        var arena: List[Byte],
         var array_slots: List[UInt32],
         root_idx: UInt32 = 0,
     ):
         self.nodes = nodes^
         self.key_index = key_index^
+        self.arena = arena^
         self.array_slots = array_slots^
         self.root_idx = root_idx
 
     def into_parts(
         deinit self,
-    ) -> Tuple[List[Node], KeyIndex, List[UInt32], UInt32]:
+    ) -> Tuple[List[Node], KeyIndex, List[Byte], List[UInt32], UInt32]:
         return (
             self.nodes^,
             self.key_index^,
+            self.arena^,
             self.array_slots^,
             self.root_idx,
         )
@@ -116,8 +131,191 @@ def _finalize_array_slots(
     anode.flags |= NodeFlags.SLOTTED
 
 
-def parse_tape[strict: Bool](data: Span[Byte, _]) -> Result[_ParsedTape]:
-    """Parse RFC 8259 JSON bytes into a flat tape of 32-byte `Node`s."""
+@inline(.always)
+def _parse_eager_number(
+    ptr: ImmPointer[Byte, _],
+    start: Int,
+    n: Int,
+    mut out_kind: NodeKind,
+    mut out_flags: UInt8,
+    mut out_bits: UInt64,
+    mut err_pos: Int,
+) -> Int:
+    """Single-pass strict number parse directly into inline 64-bit eager payload.
+
+    Returns exclusive end offset on success, or `-1` on syntax error.
+    """
+    var p = start
+    var neg = False
+    if p < n and ptr[unsafe_offset=p] == Byte(ord("-")):
+        neg = True
+        p += 1
+    if p >= n:
+        err_pos = p
+        return -1
+
+    var first = ptr[unsafe_offset=p]
+    var acc: UInt64 = 0
+    var num_start = p
+    var overflow_i64 = False
+
+    if first == Byte(ord("0")):
+        p += 1
+        if p < n:
+            var nb = ptr[unsafe_offset=p]
+            if (nb - Byte(ord("0"))) <= 9:
+                err_pos = p
+                return -1
+    elif first >= Byte(ord("1")) and first <= Byte(ord("9")):
+        acc = UInt64(first - Byte(ord("0")))
+        p += 1
+        var fast_end = min(n, num_start + 18)
+        while p < fast_end:
+            var d = ptr[unsafe_offset=p] - Byte(ord("0"))
+            if d > 9:
+                break
+            acc = acc * 10 + UInt64(d)
+            p += 1
+        if (
+            p == fast_end
+            and p < n
+            and (ptr[unsafe_offset=p] - Byte(ord("0"))) <= 9
+        ):
+            overflow_i64 = True
+            while p < n and (ptr[unsafe_offset=p] - Byte(ord("0"))) <= 9:
+                p += 1
+    else:
+        err_pos = p
+        return -1
+
+    # Float if followed by '.' or 'e'/'E': parse directly via Eisel-Lemire.
+    if p < n:
+        var ch = ptr[unsafe_offset=p]
+        if ch == Byte(ord(".")) or ch == Byte(ord("e")) or ch == Byte(ord("E")):
+            var fv, end_pos, ok = parse_float64_at(ptr, start, n)
+            if not ok:
+                err_pos = end_pos
+                return -1
+            out_kind = NodeKind.Float
+            out_flags = 0
+            out_bits = bitcast[DType.uint64, 1](fv)
+            return end_pos
+
+    # Pure integer fast path (<= 18 digits): guaranteed to fit in Int64.
+    if not overflow_i64:
+        out_kind = NodeKind.Integer
+        out_flags = 0
+        out_bits = (UInt64(0) - acc) if neg else acc
+        return p
+
+    # Slow path (>= 19 digits): try Int64 -> UInt64 -> Float64 promotion.
+    var raw = Span(unsafe_ptr=ptr.unsafe_offset(start), length=p - start)
+    var ri = decode_int64(raw)
+    if ri.is_ok():
+        out_kind = NodeKind.Integer
+        out_flags = 0
+        out_bits = UInt64(ri.unsafe_take_value())
+        return p
+    var ru = decode_uint64(raw)
+    if ru.is_ok():
+        out_kind = NodeKind.Integer
+        out_flags = NodeFlags.IS_UNSIGNED
+        out_bits = ru.unsafe_take_value()
+        return p
+    var fv, end_pos, ok = parse_float64_at(ptr, start, n)
+    if not ok:
+        err_pos = end_pos
+        return -1
+    out_kind = NodeKind.Float
+    out_flags = 0
+    out_bits = bitcast[DType.uint64, 1](fv)
+    return p
+
+
+@inline(.always)
+def _match_true(ptr: ImmPointer[Byte, _], pos: Int, n: Int) -> Bool:
+    if pos + 4 > n:
+        return False
+    if __is_run_in_comptime_interpreter:
+        return (
+            ptr[unsafe_offset=pos + 1] == Byte(ord("r"))
+            and ptr[unsafe_offset=pos + 2] == Byte(ord("u"))
+            and ptr[unsafe_offset=pos + 3] == Byte(ord("e"))
+        )
+    return bitcast[DType.uint32, 1](ptr.unsafe_load[width=4](pos)) == UInt32(
+        0x65757274
+    )
+
+
+@inline(.always)
+def _match_false(ptr: ImmPointer[Byte, _], pos: Int, n: Int) -> Bool:
+    if pos + 5 > n:
+        return False
+    if __is_run_in_comptime_interpreter:
+        return (
+            ptr[unsafe_offset=pos + 1] == Byte(ord("a"))
+            and ptr[unsafe_offset=pos + 2] == Byte(ord("l"))
+            and ptr[unsafe_offset=pos + 3] == Byte(ord("s"))
+            and ptr[unsafe_offset=pos + 4] == Byte(ord("e"))
+        )
+    return bitcast[DType.uint32, 1](
+        ptr.unsafe_load[width=4](pos + 1)
+    ) == UInt32(0x65736C61)
+
+
+@inline(.always)
+def _match_null(ptr: ImmPointer[Byte, _], pos: Int, n: Int) -> Bool:
+    if pos + 4 > n:
+        return False
+    if __is_run_in_comptime_interpreter:
+        return (
+            ptr[unsafe_offset=pos + 1] == Byte(ord("u"))
+            and ptr[unsafe_offset=pos + 2] == Byte(ord("l"))
+            and ptr[unsafe_offset=pos + 3] == Byte(ord("l"))
+        )
+    return bitcast[DType.uint32, 1](ptr.unsafe_load[width=4](pos)) == UInt32(
+        0x6C6C756E
+    )
+
+
+@inline(.always)
+def _stage_eager_bytes(
+    src_ptr: ImmPointer[Byte, _],
+    start: Int,
+    length: Int,
+    has_esc: Bool,
+    arena_ptr: MutPointer[Byte, _],
+    mut arena_pos: Int,
+) -> Tuple[UInt32, UInt32, Byte]:
+    """Copy or unescape `src_ptr[start..start+length]` directly into `arena`."""
+    var dst_start = arena_pos
+    var written: Int
+    if not has_esc:
+        if length > 0:
+            unsafe_memcpy(
+                dest=arena_ptr.unsafe_offset(arena_pos),
+                src=src_ptr.unsafe_offset(start),
+                count=length,
+            )
+        written = length
+    else:
+        var raw = Span(unsafe_ptr=src_ptr.unsafe_offset(start), length=length)
+        written = decode_string_to_buf_unchecked(
+            raw, NodeFlags.HAS_ESCAPE, arena_ptr.unsafe_offset(arena_pos)
+        )
+    arena_pos += written
+    var first_b = arena_ptr[unsafe_offset=dst_start] if written > 0 else Byte(0)
+    return (UInt32(dst_start), UInt32(written), first_b)
+
+
+def parse_tape[
+    strict: Bool, eager: Bool = False
+](data: Span[Byte, _]) -> Result[_ParsedTape]:
+    """Parse RFC 8259 JSON bytes into a flat tape of 32-byte `Node`s.
+
+    When `eager=True`, strings and keys are copied/unescaped directly into an
+    owned byte arena and numbers are decoded inline in a single pass.
+    """
     comptime if strict:
         if not is_valid_utf8_fast(data):
             return .Err(Error("JSON parse error: input is not valid UTF-8."))
@@ -135,13 +333,15 @@ def parse_tape[strict: Bool](data: Span[Byte, _]) -> Result[_ParsedTape]:
     var stack = List[_Frame](capacity=32)
     var esc_scratch = String()
 
-    # Track whether we are currently parsing an object member key or a value.
+    # In `eager=True`, decoded strings/keys are bounded by input length `n`.
+    var arena = List[Byte](capacity=max(1, n) if eager else 0)
+    var arena_pos = 0
+    comptime if eager:
+        arena.resize(unsafe_uninit_length=max(1, n))
+
     var has_pending_key = False
     var pending_key = KeySeg()
 
-    # Main iterative state machine:
-    # Each iteration parses one JSON value (scalar or container open), then
-    # resolves container closings / commas / next object key.
     while True:
         var b = ptr[unsafe_offset=pos]
         var node_idx = UInt32(len(nodes))
@@ -177,14 +377,27 @@ def parse_tape[strict: Bool](data: Span[Byte, _]) -> Result[_ParsedTape]:
             if len(stack) > 0:
                 ref top = stack[len(stack) - 1]
                 if top.is_object:
-                    key_index.index_child(
-                        top.node_idx,
-                        pending_key,
-                        node_idx,
-                        nodes,
-                        data,
-                        esc_scratch,
-                    )
+                    comptime if eager:
+                        var key_buf = Span(
+                            unsafe_ptr=arena.unsafe_ptr(), length=n
+                        )
+                        key_index.index_child(
+                            top.node_idx,
+                            pending_key,
+                            node_idx,
+                            nodes,
+                            key_buf,
+                            esc_scratch,
+                        )
+                    else:
+                        key_index.index_child(
+                            top.node_idx,
+                            pending_key,
+                            node_idx,
+                            nodes,
+                            data,
+                            esc_scratch,
+                        )
                 _link_child(nodes, top.node_idx, node_idx, top.contiguous)
             has_pending_key = False
             pos = skip_ws(ptr, pos + 1, n)
@@ -213,8 +426,16 @@ def parse_tape[strict: Bool](data: Span[Byte, _]) -> Result[_ParsedTape]:
                     )
                 var ks = pos + 1
                 var kl = close_q - ks
-                var kfirst = ptr[unsafe_offset=ks] if kl > 0 else Byte(0)
-                pending_key = KeySeg(UInt32(ks), UInt32(kl), kfirst, has_esc)
+                comptime if eager:
+                    var a_start, a_len, a_first = _stage_eager_bytes(
+                        ptr, ks, kl, has_esc, arena.unsafe_ptr(), arena_pos
+                    )
+                    pending_key = KeySeg(a_start, a_len, a_first, False)
+                else:
+                    var kfirst = ptr[unsafe_offset=ks] if kl > 0 else Byte(0)
+                    pending_key = KeySeg(
+                        UInt32(ks), UInt32(kl), kfirst, has_esc
+                    )
                 has_pending_key = True
                 pos = skip_ws(ptr, close_q + 1, n)
                 if pos >= n or ptr[unsafe_offset=pos] != Byte(ord(":")):
@@ -254,14 +475,27 @@ def parse_tape[strict: Bool](data: Span[Byte, _]) -> Result[_ParsedTape]:
             if len(stack) > 0:
                 ref top = stack[len(stack) - 1]
                 if top.is_object:
-                    key_index.index_child(
-                        top.node_idx,
-                        pending_key,
-                        node_idx,
-                        nodes,
-                        data,
-                        esc_scratch,
-                    )
+                    comptime if eager:
+                        var key_buf = Span(
+                            unsafe_ptr=arena.unsafe_ptr(), length=n
+                        )
+                        key_index.index_child(
+                            top.node_idx,
+                            pending_key,
+                            node_idx,
+                            nodes,
+                            key_buf,
+                            esc_scratch,
+                        )
+                    else:
+                        key_index.index_child(
+                            top.node_idx,
+                            pending_key,
+                            node_idx,
+                            nodes,
+                            data,
+                            esc_scratch,
+                        )
                 _link_child(nodes, top.node_idx, node_idx, top.contiguous)
             has_pending_key = False
             pos = skip_ws(ptr, pos + 1, n)
@@ -289,41 +523,66 @@ def parse_tape[strict: Bool](data: Span[Byte, _]) -> Result[_ParsedTape]:
                 )
             var s_start = pos + 1
             var s_len = close_q - s_start
-            nodes.append(
-                Node(
-                    kind=NodeKind.String,
-                    flags=NodeFlags.HAS_ESCAPE if has_esc else 0,
-                    key_flags=k_flags,
-                    key_tag=k_tag,
-                    start=UInt32(s_start),
-                    len=UInt32(s_len),
-                    key_start=k_start,
-                    key_len=k_len,
+            comptime if eager:
+                var a_start, a_len, _ = _stage_eager_bytes(
+                    ptr, s_start, s_len, has_esc, arena.unsafe_ptr(), arena_pos
                 )
-            )
+                nodes.append(
+                    Node(
+                        kind=NodeKind.String,
+                        flags=0,
+                        key_flags=k_flags,
+                        key_tag=k_tag,
+                        start=a_start,
+                        len=a_len,
+                        key_start=k_start,
+                        key_len=k_len,
+                    )
+                )
+            else:
+                nodes.append(
+                    Node(
+                        kind=NodeKind.String,
+                        flags=NodeFlags.HAS_ESCAPE if has_esc else 0,
+                        key_flags=k_flags,
+                        key_tag=k_tag,
+                        start=UInt32(s_start),
+                        len=UInt32(s_len),
+                        key_start=k_start,
+                        key_len=k_len,
+                    )
+                )
             if len(stack) > 0:
                 ref top = stack[len(stack) - 1]
                 if top.is_object:
-                    key_index.index_child(
-                        top.node_idx,
-                        pending_key,
-                        node_idx,
-                        nodes,
-                        data,
-                        esc_scratch,
-                    )
+                    comptime if eager:
+                        var key_buf = Span(
+                            unsafe_ptr=arena.unsafe_ptr(), length=n
+                        )
+                        key_index.index_child(
+                            top.node_idx,
+                            pending_key,
+                            node_idx,
+                            nodes,
+                            key_buf,
+                            esc_scratch,
+                        )
+                    else:
+                        key_index.index_child(
+                            top.node_idx,
+                            pending_key,
+                            node_idx,
+                            nodes,
+                            data,
+                            esc_scratch,
+                        )
                 _link_child(nodes, top.node_idx, node_idx, top.contiguous)
             has_pending_key = False
             pos = close_q + 1
 
         elif b == Byte(ord("t")):
             comptime if strict:
-                if (
-                    pos + 4 > n
-                    or ptr[unsafe_offset=pos + 1] != Byte(ord("r"))
-                    or ptr[unsafe_offset=pos + 2] != Byte(ord("u"))
-                    or ptr[unsafe_offset=pos + 3] != Byte(ord("e"))
-                ):
+                if not _match_true(ptr, pos, n):
                     return .Err(
                         _make_parse_error(
                             data, pos, "Invalid literal; expected 'true'."
@@ -351,27 +610,34 @@ def parse_tape[strict: Bool](data: Span[Byte, _]) -> Result[_ParsedTape]:
             if len(stack) > 0:
                 ref top = stack[len(stack) - 1]
                 if top.is_object:
-                    key_index.index_child(
-                        top.node_idx,
-                        pending_key,
-                        node_idx,
-                        nodes,
-                        data,
-                        esc_scratch,
-                    )
+                    comptime if eager:
+                        var key_buf = Span(
+                            unsafe_ptr=arena.unsafe_ptr(), length=n
+                        )
+                        key_index.index_child(
+                            top.node_idx,
+                            pending_key,
+                            node_idx,
+                            nodes,
+                            key_buf,
+                            esc_scratch,
+                        )
+                    else:
+                        key_index.index_child(
+                            top.node_idx,
+                            pending_key,
+                            node_idx,
+                            nodes,
+                            data,
+                            esc_scratch,
+                        )
                 _link_child(nodes, top.node_idx, node_idx, top.contiguous)
             has_pending_key = False
             pos += 4
 
         elif b == Byte(ord("f")):
             comptime if strict:
-                if (
-                    pos + 5 > n
-                    or ptr[unsafe_offset=pos + 1] != Byte(ord("a"))
-                    or ptr[unsafe_offset=pos + 2] != Byte(ord("l"))
-                    or ptr[unsafe_offset=pos + 3] != Byte(ord("s"))
-                    or ptr[unsafe_offset=pos + 4] != Byte(ord("e"))
-                ):
+                if not _match_false(ptr, pos, n):
                     return .Err(
                         _make_parse_error(
                             data, pos, "Invalid literal; expected 'false'."
@@ -399,26 +665,34 @@ def parse_tape[strict: Bool](data: Span[Byte, _]) -> Result[_ParsedTape]:
             if len(stack) > 0:
                 ref top = stack[len(stack) - 1]
                 if top.is_object:
-                    key_index.index_child(
-                        top.node_idx,
-                        pending_key,
-                        node_idx,
-                        nodes,
-                        data,
-                        esc_scratch,
-                    )
+                    comptime if eager:
+                        var key_buf = Span(
+                            unsafe_ptr=arena.unsafe_ptr(), length=n
+                        )
+                        key_index.index_child(
+                            top.node_idx,
+                            pending_key,
+                            node_idx,
+                            nodes,
+                            key_buf,
+                            esc_scratch,
+                        )
+                    else:
+                        key_index.index_child(
+                            top.node_idx,
+                            pending_key,
+                            node_idx,
+                            nodes,
+                            data,
+                            esc_scratch,
+                        )
                 _link_child(nodes, top.node_idx, node_idx, top.contiguous)
             has_pending_key = False
             pos += 5
 
         elif b == Byte(ord("n")):
             comptime if strict:
-                if (
-                    pos + 4 > n
-                    or ptr[unsafe_offset=pos + 1] != Byte(ord("u"))
-                    or ptr[unsafe_offset=pos + 2] != Byte(ord("l"))
-                    or ptr[unsafe_offset=pos + 3] != Byte(ord("l"))
-                ):
+                if not _match_null(ptr, pos, n):
                     return .Err(
                         _make_parse_error(
                             data, pos, "Invalid literal; expected 'null'."
@@ -446,54 +720,112 @@ def parse_tape[strict: Bool](data: Span[Byte, _]) -> Result[_ParsedTape]:
             if len(stack) > 0:
                 ref top = stack[len(stack) - 1]
                 if top.is_object:
-                    key_index.index_child(
-                        top.node_idx,
-                        pending_key,
-                        node_idx,
-                        nodes,
-                        data,
-                        esc_scratch,
-                    )
+                    comptime if eager:
+                        var key_buf = Span(
+                            unsafe_ptr=arena.unsafe_ptr(), length=n
+                        )
+                        key_index.index_child(
+                            top.node_idx,
+                            pending_key,
+                            node_idx,
+                            nodes,
+                            key_buf,
+                            esc_scratch,
+                        )
+                    else:
+                        key_index.index_child(
+                            top.node_idx,
+                            pending_key,
+                            node_idx,
+                            nodes,
+                            data,
+                            esc_scratch,
+                        )
                 _link_child(nodes, top.node_idx, node_idx, top.contiguous)
             has_pending_key = False
             pos += 4
 
-        elif b == Byte(ord("-")) or (
-            b >= Byte(ord("0")) and b <= Byte(ord("9"))
-        ):
-            var is_float = False
-            var err_pos = 0
-            var end_pos = scan_number[strict](ptr, pos, n, is_float, err_pos)
-            if end_pos < 0:
-                return .Err(
-                    _make_parse_error(data, err_pos, "Malformed JSON number.")
+        elif b == Byte(ord("-")) or (b - Byte(ord("0"))) <= 9:
+            comptime if eager:
+                var num_kind = NodeKind.Integer
+                var num_flags: UInt8 = 0
+                var num_bits: UInt64 = 0
+                var err_pos = 0
+                var end_pos = _parse_eager_number(
+                    ptr, pos, n, num_kind, num_flags, num_bits, err_pos
                 )
-            nodes.append(
-                Node(
-                    kind=NodeKind.Float if is_float else NodeKind.Integer,
-                    flags=0,
+                if end_pos < 0:
+                    return .Err(
+                        _make_parse_error(
+                            data, err_pos, "Malformed JSON number."
+                        )
+                    )
+                var num_node = Node(
+                    kind=num_kind,
+                    flags=num_flags,
                     key_flags=k_flags,
                     key_tag=k_tag,
-                    start=UInt32(pos),
-                    len=UInt32(end_pos - pos),
+                    start=UInt32(num_bits & 0xFFFFFFFF),
+                    len=UInt32(num_bits >> 32),
                     key_start=k_start,
                     key_len=k_len,
                 )
-            )
-            if len(stack) > 0:
-                ref top = stack[len(stack) - 1]
-                if top.is_object:
-                    key_index.index_child(
-                        top.node_idx,
-                        pending_key,
-                        node_idx,
-                        nodes,
-                        data,
-                        esc_scratch,
+                nodes.append(num_node)
+                if len(stack) > 0:
+                    ref top = stack[len(stack) - 1]
+                    if top.is_object:
+                        var key_buf = Span(
+                            unsafe_ptr=arena.unsafe_ptr(), length=n
+                        )
+                        key_index.index_child(
+                            top.node_idx,
+                            pending_key,
+                            node_idx,
+                            nodes,
+                            key_buf,
+                            esc_scratch,
+                        )
+                    _link_child(nodes, top.node_idx, node_idx, top.contiguous)
+                has_pending_key = False
+                pos = end_pos
+            else:
+                var is_float = False
+                var err_pos = 0
+                var end_pos = scan_number[strict](
+                    ptr, pos, n, is_float, err_pos
+                )
+                if end_pos < 0:
+                    return .Err(
+                        _make_parse_error(
+                            data, err_pos, "Malformed JSON number."
+                        )
                     )
-                _link_child(nodes, top.node_idx, node_idx, top.contiguous)
-            has_pending_key = False
-            pos = end_pos
+                nodes.append(
+                    Node(
+                        kind=NodeKind.Float if is_float else NodeKind.Integer,
+                        flags=0,
+                        key_flags=k_flags,
+                        key_tag=k_tag,
+                        start=UInt32(pos),
+                        len=UInt32(end_pos - pos),
+                        key_start=k_start,
+                        key_len=k_len,
+                    )
+                )
+                if len(stack) > 0:
+                    ref top = stack[len(stack) - 1]
+                    if top.is_object:
+                        key_index.index_child(
+                            top.node_idx,
+                            pending_key,
+                            node_idx,
+                            nodes,
+                            data,
+                            esc_scratch,
+                        )
+                    _link_child(nodes, top.node_idx, node_idx, top.contiguous)
+                has_pending_key = False
+                pos = end_pos
 
         else:
             return .Err(
@@ -544,10 +876,18 @@ def parse_tape[strict: Bool](data: Span[Byte, _]) -> Result[_ParsedTape]:
                         )
                     var ks = pos + 1
                     var kl = close_q - ks
-                    var kfirst = ptr[unsafe_offset=ks] if kl > 0 else Byte(0)
-                    pending_key = KeySeg(
-                        UInt32(ks), UInt32(kl), kfirst, has_esc
-                    )
+                    comptime if eager:
+                        var a_start, a_len, a_first = _stage_eager_bytes(
+                            ptr, ks, kl, has_esc, arena.unsafe_ptr(), arena_pos
+                        )
+                        pending_key = KeySeg(a_start, a_len, a_first, False)
+                    else:
+                        var kfirst = ptr[unsafe_offset=ks] if kl > 0 else Byte(
+                            0
+                        )
+                        pending_key = KeySeg(
+                            UInt32(ks), UInt32(kl), kfirst, has_esc
+                        )
                     has_pending_key = True
                     pos = skip_ws(ptr, close_q + 1, n)
                     if pos >= n or ptr[unsafe_offset=pos] != Byte(ord(":")):
@@ -610,4 +950,7 @@ def parse_tape[strict: Bool](data: Span[Byte, _]) -> Result[_ParsedTape]:
                 )
             )
 
-    return .Ok(_ParsedTape(nodes^, key_index^, array_slots^, 0))
+    comptime if eager:
+        arena.resize(unsafe_uninit_length=arena_pos)
+
+    return .Ok(_ParsedTape(nodes^, key_index^, arena^, array_slots^, 0))

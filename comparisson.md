@@ -370,3 +370,38 @@ All Tier 1 optimizations have been implemented in:
 
 All **17 tests** across `test_parsing.mojo`, `test_views.mojo`, and `test_serde.mojo` (including the new `test_numeric_formatting_and_direct_edge_cases`) pass.
 
+---
+
+## 8. Tier 2 Optimization Results (Implemented & Measured on Apple M1)
+
+Tier 2 algorithmic upgrades have been implemented with full attribution to original authors:
+- [src/tape/fast_float.mojo](file:///Users/samuel/coding/mojo/mojson/src/tape/fast_float.mojo) & [src/tape/fast_float_tables.mojo](file:///Users/samuel/coding/mojo/mojson/src/tape/fast_float_tables.mojo): Single-pass RFC 8259 `Float64` parser implementing **Clinger's fast path** (William D. Clinger, PLDI 1990), **Eisel-Lemire + Mushtak-Lemire 128-bit truncated power-of-5 conversion** (Michael Eisel, Daniel Lemire & Noble Mushtak, `fast_float` / `simdjson`, Apache-2.0 / MIT), and **SWAR 4/8-digit decimal parsing** (Johnny Lee & Daniel Lemire), with exact `atof` fallback for >19 digits.
+- [src/tape/fmt_num.mojo](file:///Users/samuel/coding/mojo/mojson/src/tape/fmt_num.mojo): Native `UInt128` **Dragonbox** binary64-to-decimal (`mul` + `umulh` on ARM64, replacing Mojo stdlib's 32-bit emulated `_umul128`), crediting **Junekey Jeon** (`dragonbox`, Apache-2.0 / BSL-1.0) and reusing Mojo stdlib's `global_constant[cache_f64]()`.
+- [src/tape/lexer.mojo](file:///Users/samuel/coding/mojo/mojson/src/tape/lexer.mojo): Vectorized **Keiser-Lemire SIMD UTF-8 validation** (John Keiser & Daniel Lemire, `simdjson` / `simdutf`, Apache-2.0; Mojo `_dynamic_shuffle` + `llvm.usub.sat` + comptime-interpreter guard pattern credited to Brian Grenier's `EmberJson`, Apache-2.0), ARM64 NEON fast `_first_match_16` (`bitcast[DType.uint64, 2]` + `ctz >> 3` avoiding `pack_bits`), and 1-branch `skip_ws` (`b > 0x20`).
+- [src/tape/reader.mojo](file:///Users/samuel/coding/mojo/mojson/src/tape/reader.mojo) & [src/parser.mojo](file:///Users/samuel/coding/mojo/mojson/src/parser.mojo): Single-pass `Mode.Eager` materialization (`parse_tape[True, True]`) staging keys/strings directly into the arena and decoding scalars inline (eliminating 3 extra passes of `_materialize_eager`) + single 32-bit unaligned literal checks (`true`/`false`/`null`).
+
+### Verified Progression: Baseline → Tier 1 → Tier 2 (Apple M1, AOT `mojo build`)
+
+| Benchmark | Original Baseline | After Tier 1 | After Tier 2 | Total Speedup | SOTA Comparison (Apple M1) |
+| :--- | ---: | ---: | ---: | ---: | :--- |
+| **`to_json` (`bench_items`)** | 237 MB/s | 1,725 MB/s | **1,842 – 1,911 MB/s** | **7.8× – 8.1×** | **+20%–24% faster than `Glaze` (1,538), +70%–76% faster than `sonic-rs` (1,084)** |
+| **`write_json` pre-sized (`bench_items`)** | 242 MB/s | 1,793 MB/s | **1,908 – 1,944 MB/s** | **7.9× – 8.0×** | **+25%–27% faster than `Glaze` (1,528)** |
+| **`to_json` (`wide_struct`, 16 fields)** | 271 MB/s | 1,936 MB/s | **2,003 – 2,063 MB/s** | **7.4× – 7.6×** | **Over 2 GB/s! +45%–50% faster than `sonic-rs` (1,378)** |
+| **`to_json` (`escaped_strings`)** | 592 MB/s | 1,680 MB/s | **1,827 – 1,872 MB/s** | **3.1× – 3.2×** | **+34%–37% faster than `serde_json` (1,365)** |
+| **`dom_write_eager` (`canada.json`)** | 93 MB/s | 335 MB/s | **347 – 357 MB/s** | **3.7× – 3.8×** | Down from 22.4 ms → 5.8–6.0 ms |
+| **`from_json` (`bench_items`, in-order)** | 463 MB/s | 748 MB/s | **834 – 847 MB/s** | **1.80× – 1.83×** | **+38% faster than `sonic-rs` (608) & +40% faster than `serde_json` (599)** |
+| **`from_json` (`bench_items_ooo`, reversed)** | 445 MB/s | 759 MB/s | **829 – 840 MB/s** | **1.86× – 1.89×** | **+37% faster than `sonic-rs` (609) & +35% faster than `serde_json` (616)** |
+| **`from_json` (`wide_struct`, 16 fields)** | 518 MB/s | 837 MB/s | **954 MB/s** | **1.84×** | **+34% faster than `sonic-rs` (714) & +49% faster than `serde_json` (640)** |
+| **`from_json` (`escaped_strings`)** | 549 MB/s | 643 MB/s | **657 – 683 MB/s** | **1.20× – 1.24×** | — |
+| **`parse_json[Strict]` (`twitter.json`)** | 912 MB/s | 1,053 MB/s | **1,340 – 1,418 MB/s** | **1.47× – 1.55×** | **3× faster than `serde_json` (451); Keiser-Lemire UTF-8: 5.7 → 13.1 GB/s (2.3×)** |
+| **`parse_json[Strict]` (`citm_catalog`)** | 1,293 MB/s | 1,525 MB/s | **1,591 – 1,737 MB/s** | **1.23× – 1.34×** | **2.7× faster than `serde_json` (625)** |
+| **`parse_json[Eager]` (`bench_json.mojo`)** | 544 MB/s | 609 MB/s | **817 MB/s** | **1.50×** | Single-pass owned arena + inline scalars |
+| **`parse_json[Eager]` (`twitter.json`)** | 632 MB/s | 749 MB/s | **1,163 MB/s** | **1.84×** | **2.6× faster than `serde_json::Value` (451)** |
+| **`parse_json[Eager]` (`citm_catalog`)** | 1,027 MB/s | 1,177 MB/s | **1,589 MB/s** | **1.55×** | Matches `Mode.Strict` while owning all strings & scalars! |
+| **`parse_json[Eager]` (`canada.json`)** | 390 MB/s | 413 MB/s | **724 MB/s** | **1.86×** | Down from 5.76 ms → 3.11 ms (single-pass Eisel-Lemire) |
+| **`dom_read_strict` (`bench_items`)** | 1,984 MB/s | 2,206 MB/s | **2,928 MB/s** | **1.48×** | Eisel-Lemire accelerates lazy reads |
+| **`dom_read_strict` (`wide_struct`)** | 6,601 MB/s | 6,926 MB/s | **10,819 MB/s** | **1.64×** | Over **10.8 GB/s** lazy / **25.6 GB/s** eager reads |
+
+All **18 tests** across `test_parsing.mojo`, `test_views.mojo`, and `test_serde.mojo` (including `test_simd_utf8_and_eisel_lemire_floats` and `test_comptime_parsing`) pass.
+
+

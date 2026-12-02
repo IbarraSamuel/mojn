@@ -8,7 +8,8 @@ Credits:
   BSL-1.0) via Mojo stdlib's `std.builtin._format_float._to_decimal`.
 """
 
-from std.builtin._format_float import _to_decimal
+from std.builtin._format_float import _to_decimal, cache_f64
+from std.builtin.globals import global_constant
 from std.collections import Array
 from std.math import isinf, isnan
 from std.memory import ImmPointer, MutPointer, unsafe_memcpy
@@ -139,12 +140,161 @@ def format_i64(val: Int64, dst: MutPointer[Byte, _]) -> Int:
 
 
 @inline(.always)
+def _rotr64(n: UInt64, r: UInt64) -> UInt64:
+    var m = r & 63
+    return (n >> m) | (n << ((64 - m) & 63))
+
+
+@inline(.always)
+def _remove_trailing_zeros_u64(mut sig: UInt64, mut exp: Int):
+    """Fastest branchless trailing-zero removal by Junekey Jeon (Dragonbox)."""
+    var r = _rotr64(sig * UInt64(28999941890838049), 8)
+    var b = r < UInt64(184467440738)
+    var s = Int(b)
+    if b:
+        sig = r
+
+    r = _rotr64(sig * UInt64(182622766329724561), 4)
+    b = r < UInt64(1844674407370956)
+    s = s * 2 + Int(b)
+    if b:
+        sig = r
+
+    r = _rotr64(sig * UInt64(10330176681277348905), 2)
+    b = r < UInt64(184467440737095517)
+    s = s * 2 + Int(b)
+    if b:
+        sig = r
+
+    r = _rotr64(sig * UInt64(14757395258967641293), 1)
+    b = r < UInt64(1844674407370955162)
+    s = s * 2 + Int(b)
+    if b:
+        sig = r
+
+    exp += s
+
+
+@inline(.always)
+def _umul128_hi(x: UInt64, y: UInt64) -> UInt64:
+    return UInt64((UInt128(x) * UInt128(y)) >> 64)
+
+
+@inline(.always)
+def _compute_mul_parity_f64(
+    two_f: UInt64, cache: UInt128, beta: Int
+) -> Tuple[Bool, Bool]:
+    var c_hi = UInt64(cache >> 64)
+    var c_lo = UInt64(cache)
+    var hl = UInt128(two_f) * UInt128(c_lo)
+    var r_hi = two_f * c_hi + UInt64(hl >> 64)
+    var r_lo = UInt64(hl)
+    var b = UInt64(beta)
+    var parity = ((r_hi >> (64 - b)) & 1) != 0
+    var is_int = ((r_hi << b) | (r_lo >> (64 - b))) == 0
+    return (parity, is_int)
+
+
+@inline(.always)
+def _to_decimal_f64_fast(mut sig: UInt64, mut exp: Int):
+    """Native UInt128 Dragonbox binary64-to-decimal (Junekey Jeon, Apache-2.0).
+
+    Uses hardware 64x64->128 multiply (`mul` + `umulh`) against Mojo stdlib's
+    `global_constant[cache_f64]()` table, avoiding 32-bit emulation overhead.
+    """
+    var two_fc = sig << 1
+    var binary_exp = exp
+    ref table = global_constant[cache_f64]()
+
+    if binary_exp != 0:
+        binary_exp += -1023 - 52
+        if two_fc == 0:
+            # Shorter-interval boundary case (exact power of 2).
+            var minus_k = (binary_exp * 631305 - 261663) >> 21
+            var beta = binary_exp + ((minus_k * -1741647) >> 19)
+            var cache_index = -minus_k - (-292)
+            var c_hi = UInt64(table[cache_index] >> 64)
+            var shift = UInt64(64 - 52 - 1 - beta)
+            var xi = (c_hi - (c_hi >> 54)) >> shift
+            var zi = (c_hi + (c_hi >> 53)) >> shift
+            if not (binary_exp >= -54 and binary_exp <= 2):
+                xi += 1
+            sig = _umul128_hi(zi, UInt64(1844674407370955162))
+            if sig * 10 >= xi:
+                exp = minus_k + 1
+                _remove_trailing_zeros_u64(sig, exp)
+                return
+            # Delegate rare shorter-interval round-up fallback to stdlib exact impl.
+            var orig_sig = UInt64(0)
+            var orig_exp = exp
+            _to_decimal[DType.float64](orig_sig, orig_exp)
+            sig = orig_sig
+            exp = orig_exp
+            return
+        two_fc |= UInt64(1) << 53
+    else:
+        binary_exp = -1022 - 52
+
+    var include_endpoints = (two_fc & 2) == 0
+
+    # Step 1: Schubfach/Dragonbox multiplier calculation (kappa = 2, min_k = -292).
+    var minus_k = ((binary_exp * 315653) >> 20) - 2
+    var beta = binary_exp + ((-minus_k * 1741647) >> 19)
+    var cache_index = -minus_k + 292
+    var cache = table[cache_index]
+    var c_hi = UInt64(cache >> 64)
+    var c_lo = UInt64(cache)
+
+    var deltai = c_hi >> UInt64(63 - beta)
+    var u = (two_fc | 1) << UInt64(beta)
+    var mul192 = UInt128(u) * UInt128(c_hi) + UInt128(_umul128_hi(u, c_lo))
+    var z_int = UInt64(mul192 >> 64)
+    var z_is_int = UInt64(mul192) == 0
+
+    # Step 2: Divide by 10^(kappa+1) = 1000 via magic multiply.
+    sig = _umul128_hi(z_int, UInt64(4722366482869645214)) >> 8
+    var r = z_int - 1000 * sig
+
+    if r < deltai:
+        if r == 0 and z_is_int and not include_endpoints:
+            sig -= 1
+            r = 1000
+        else:
+            exp = minus_k + 3
+            _remove_trailing_zeros_u64(sig, exp)
+            return
+    elif r == deltai:
+        var parity, is_int = _compute_mul_parity_f64(two_fc - 1, cache, beta)
+        if parity or (is_int and include_endpoints):
+            exp = minus_k + 3
+            _remove_trailing_zeros_u64(sig, exp)
+            return
+
+    # Step 3: Smaller divisor (10^kappa = 100, magic = 656).
+    sig *= 10
+    var dist = r - (deltai >> 1) + 50
+    var approx_y_parity = ((dist ^ 50) & 1) != 0
+    var prod = UInt32(dist) * UInt32(656)
+    var divisible = (prod & UInt32(0xFFFF)) < UInt32(656)
+    sig += UInt64(prod >> 16)
+
+    if divisible:
+        var parity, is_int = _compute_mul_parity_f64(two_fc, cache, beta)
+        if parity != approx_y_parity:
+            sig -= 1
+        elif is_int and (sig & 1) != 0:
+            sig -= 1
+
+    exp = minus_k + 2
+
+
+@inline(.always)
 def format_float[
     dtype: DType
 ](val: Scalar[dtype], dst: MutPointer[Byte, _]) -> Int where (
     dtype == DType.float64 or dtype == DType.float32
 ):
-    """Format `Float64`/`Float32` into `dst` (capacity >= 32) using Dragonbox + 2-digit LUT.
+    """Format `Float64`/`Float32` into `dst` (capacity >= 32) using native UInt128 Dragonbox.
 
     Emits shortest round-trip RFC 8259 JSON decimal text (`null` for NaN/Inf).
     """
@@ -170,13 +320,19 @@ def format_float[
         dst[unsafe_offset=out + 2] = Byte(ord("0"))
         return out + 3
 
-    _to_decimal[dtype](sig, exp)
+    var sig_u64: UInt64
+    comptime if dtype == DType.float64:
+        sig_u64 = UInt64(sig)
+        _to_decimal_f64_fast(sig_u64, exp)
+    else:
+        _to_decimal[dtype](sig, exp)
+        sig_u64 = UInt64(sig)
 
-    # Convert decimal significand `sig` into ASCII digits using 8-digit UInt32 chunks.
+    # Convert decimal significand `sig_u64` into ASCII digits using 8-digit UInt32 chunks.
     var d_buf = Array[Byte, 24](uninitialized=True)
     var d_ptr = d_buf.unsafe_ptr()
     var lut = _DIGIT_PAIRS.unsafe_ptr()
-    var d_pos = _format_u64_to_tmp(UInt64(sig), d_ptr, lut)
+    var d_pos = _format_u64_to_tmp(sig_u64, d_ptr, lut)
 
     var ndigits = 24 - d_pos
     var digits = d_ptr.unsafe_offset(d_pos)

@@ -37,7 +37,7 @@ def _materialize_eager(
     lifetime dependency on `data` and every string, key, integer, float, and
     array element is accessible in O(1).
     """
-    var nodes, key_index, array_slots, root_idx = tape^.into_parts()
+    var nodes, key_index, _, array_slots, root_idx = tape^.into_parts()
 
     var n_nodes = len(nodes)
     var n_ptr = nodes.unsafe_ptr()

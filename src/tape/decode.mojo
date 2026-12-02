@@ -5,7 +5,8 @@ from std.collections import Array, Span
 from std.memory import ImmPointer, MutPointer, pack_bits, unsafe_memcpy
 
 from ..result import Result, ScalarResult
-from .lexer import _parse_hex4_inline
+from .fast_float import decode_float64_fast
+from .lexer import _first_match_16, _parse_hex4_inline
 from .node import NodeFlags
 
 comptime _SIMD_W: Int = 16
@@ -60,10 +61,11 @@ def _decode_string_to_buf_impl[
         while i + _SIMD_W <= n:
             var v = src.unsafe_load[width=_SIMD_W](i)
             var bs = v.eq(Byte(ord("\\")))
-            if not any(bs):
+            var idx = _first_match_16(bs)
+            if idx == _SIMD_W:
                 i += _SIMD_W
                 continue
-            i += Int(count_trailing_zeros(pack_bits(bs)))
+            i += idx
             break
         while i < n and src[unsafe_offset=i] != Byte(ord("\\")):
             i += 1
@@ -212,10 +214,11 @@ def decode_string_to_writer[
         while i + _SIMD_W <= n:
             var v = src.unsafe_load[width=_SIMD_W](i)
             var bs = v.eq(Byte(ord("\\")))
-            if not any(bs):
+            var idx = _first_match_16(bs)
+            if idx == _SIMD_W:
                 i += _SIMD_W
                 continue
-            i += Int(count_trailing_zeros(pack_bits(bs)))
+            i += idx
             break
         while i < n and src[unsafe_offset=i] != Byte(ord("\\")):
             i += 1
@@ -392,20 +395,16 @@ def decode_int64_unchecked(raw: Span[Byte, _]) -> Int64:
 
 @inline(.always)
 def decode_float64(raw: Span[Byte, _]) -> ScalarResult[Float64]:
-    """Parse a JSON number into IEEE-754 `Float64`."""
-    if len(raw) == 0:
+    """Parse a JSON number into IEEE-754 `Float64` using Clinger + Eisel-Lemire.
+    """
+    var v, ok = decode_float64_fast(raw)
+    if not ok:
         return ScalarResult[Float64](0.0, False)
-    try:
-        var v = atof(StringSpan(unsafe_from_utf8=raw))
-        return ScalarResult[Float64](v)
-    except:
-        return ScalarResult[Float64](0.0, False)
+    return ScalarResult[Float64](v)
 
 
 @inline(.always)
 def decode_float64_unchecked(raw: Span[Byte, _]) -> Float64:
     """Fast `Float64` parse assuming valid JSON number bytes."""
-    try:
-        return atof(StringSpan(unsafe_from_utf8=raw))
-    except:
-        return 0.0
+    var v, ok = decode_float64_fast(raw)
+    return v if ok else 0.0

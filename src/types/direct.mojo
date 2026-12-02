@@ -18,11 +18,9 @@ from std.utils import Variant
 from ..result import Result
 from ..tape.decode import (
     _decode_string_to_buf_impl,
-    decode_float64,
-    decode_int64,
     decode_string,
-    decode_uint64,
 )
+from ..tape.fast_float import _is_8_digits, _parse_8_digits, parse_float64_at
 from ..tape.key_index import _bytes_equal
 from ..tape.lexer import is_valid_utf8_fast, scan_number, scan_string, skip_ws
 from ..tape.node import NodeFlags
@@ -91,6 +89,9 @@ struct _DirectReader[origin: ImmOrigin](Movable):
 
     @inline(.always)
     def expect_byte(mut self, expected: Byte) raises:
+        if self.pos < self.n and self.ptr[unsafe_offset=self.pos] == expected:
+            self.pos += 1
+            return
         self.skip_ws()
         if self.peek() != expected:
             raise Error("Unexpected character in JSON.")
@@ -168,6 +169,13 @@ struct _DirectReader[origin: ImmOrigin](Movable):
         var num_start = p
         var acc = UInt64(b - Byte(ord("0")))
         p += 1
+
+        # SWAR 8-digit fast chunk if >= 8 bytes remain.
+        if p + 8 <= n:
+            var w = bitcast[DType.uint64, 1](ptr.unsafe_load[width=8](p))
+            if _is_8_digits(w):
+                acc = acc * 100_000_000 + _parse_8_digits(w)
+                p += 8
 
         # Fast path: up to 18 digits can never overflow Int64 (max 19 digits).
         var fast_end = min(n, num_start + 18)
@@ -291,18 +299,11 @@ struct _DirectReader[origin: ImmOrigin](Movable):
     @inline(.always)
     def parse_float64(mut self) raises -> Float64:
         self.skip_ws()
-        var is_float = False
-        var err_pos = 0
-        var end = scan_number[True](
-            self.ptr, self.pos, self.n, is_float, err_pos
-        )
-        if end < 0:
+        var val, end, ok = parse_float64_at(self.ptr, self.pos, self.n)
+        if not ok:
             raise Error("Expected JSON number.")
-        var r = decode_float64(self.data[self.pos : end])
-        if not r.is_ok():
-            raise Error("Invalid JSON float.")
         self.pos = end
-        return r.unsafe_take_value()
+        return val
 
     @inline(.always)
     def parse_raw_string(mut self) raises -> Tuple[Int, Int, Bool]:
@@ -570,7 +571,7 @@ def _direct_parse_struct[
         from ..mode import Mode
 
         var tape = parse_tape[True](obj_slice).take()
-        var nodes, key_index, array_slots, root_idx = tape^.into_parts()
+        var nodes, key_index, _, array_slots, root_idx = tape^.into_parts()
         var store = _Store(key_index^, array_slots^)
         var doc = JsonDocument[Mode.Strict, reader.origin](
             obj_slice,
@@ -616,15 +617,18 @@ def _direct_parse_struct[
 
                 # Fallback: scan remaining fields/aliases with immediate short-circuit.
                 if not matched:
+                    var prev_expected = expected_fi
                     comptime for fi in range(nfields):
                         comptime if not _field_is_skipped[T, fi]():
                             if not matched:
                                 comptime PRIMARY = _effective_field_name[
                                     T, fi
                                 ]()
-                                var is_hit = _key_matches_comptime[PRIMARY](
-                                    k_raw, k_esc
-                                )
+                                var is_hit = False
+                                if prev_expected != fi:
+                                    is_hit = _key_matches_comptime[PRIMARY](
+                                        k_raw, k_esc
+                                    )
                                 comptime ALIAS_N = _field_alias_count[T, fi]()
                                 comptime for ai in range(ALIAS_N):
                                     if not is_hit:
@@ -1049,7 +1053,7 @@ def _direct_parse[
         from .store import _Store
 
         var tape = parse_tape[True](slice).take()
-        var nodes, key_index, array_slots, root_idx = tape^.into_parts()
+        var nodes, key_index, _, array_slots, root_idx = tape^.into_parts()
         var store = _Store(key_index^, array_slots^)
         var doc = JsonDocument[Mode.Strict, reader.origin](
             slice,

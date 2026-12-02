@@ -19,6 +19,7 @@ from ..tape.fmt_num import (
     format_i64,
     format_u64,
 )
+from ..tape.lexer import _first_match_16
 from ..tape.node import NO_NODE, Node, NodeFlags, NodeKind
 from .attr import (
     _effective_case_name,
@@ -303,10 +304,11 @@ struct _JsonBuf[W: Writer, origin: MutOrigin](Movable):
                     | v.eq(Byte(ord("\\")))
                     | v.lt(Byte(0x20))
                 )
-                if not any(stop):
+                var idx = _first_match_16(stop)
+                if idx == _SIMD_W:
                     i += _SIMD_W
                     continue
-                i += Int(count_trailing_zeros(pack_bits(stop)))
+                i += idx
                 break
             while i < n:
                 var b = ptr[unsafe_offset=i]

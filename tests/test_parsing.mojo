@@ -138,5 +138,68 @@ def test_strict_rejection_cases() raises:
     assert_true("3:10" in err_str)
 
 
+def test_simd_utf8_and_eisel_lemire_floats() raises:
+    # Multi-byte UTF-8 across >64-byte SIMD boundaries (2-, 3-, 4-byte codepoints)
+    var utf8_src = (
+        '{"jp":"日本語テスト文字列と絵文字🚀🔥✨","ar":"مرحبا بالعالم",'
+        '"acc":"café naïve résumé über","pad":"'
+        + "abcdefghijklmnopqrstuvwxyz0123456789"
+        + '"}'
+    )
+    var doc_s = parse_json[Mode.Strict](utf8_src)
+    var doc_e = parse_json[Mode.Eager](utf8_src)
+    assert_equal(doc_s["jp"][Kind.Str], "日本語テスト文字列と絵文字🚀🔥✨")
+    assert_equal(doc_e["jp"].as_str(), "日本語テスト文字列と絵文字🚀🔥✨")
+    assert_equal(doc_e["acc"].as_str(), "café naïve résumé über")
+
+    # Invalid UTF-8 sequences rejected by Keiser-Lemire SIMD validator
+    var bad_overlong: List[Byte] = [
+        Byte(ord('"')),
+        Byte(0xC0),
+        Byte(0xAF),
+        Byte(ord('"')),
+    ]
+    with assert_raises():
+        _ = parse_json[Mode.Strict](Span(bad_overlong))
+
+    var bad_surrogate: List[Byte] = [
+        Byte(ord('"')),
+        Byte(0xED),
+        Byte(0xA0),
+        Byte(0x80),
+        Byte(ord('"')),
+    ]
+    with assert_raises():
+        _ = parse_json[Mode.Strict](Span(bad_surrogate))
+
+    var bad_trunc: List[Byte] = [
+        Byte(ord('"')),
+        Byte(0xE2),
+        Byte(0x82),
+        Byte(ord('"')),
+    ]
+    with assert_raises():
+        _ = parse_json[Mode.Strict](Span(bad_trunc))
+
+    # Eisel-Lemire + Clinger + >19-digit fallback + subnormals + single-pass Eager
+    var fjson = (
+        '{"c1":-65.613616999999977,"c2":43.420273000000009,'
+        '"sub":5e-324,"tiny":2.2250738585072014e-308,'
+        '"big":1.7976931348623157e308,'
+        '"long":0.12345678901234567890123456789,'
+        '"neg0":-0.0,"zero":0.0,"clinger":129.95}'
+    )
+    var fd_s = parse_json[Mode.Strict](fjson)
+    var fd_e = parse_json[Mode.Eager](fjson)
+    assert_equal(fd_s["c1"][Kind.Float], -65.613616999999977)
+    assert_equal(fd_e["c1"][Kind.Float], -65.613616999999977)
+    assert_equal(fd_e["c2"][Kind.Float], 43.420273000000009)
+    assert_equal(fd_e["sub"][Kind.Float], 5e-324)
+    assert_equal(fd_e["tiny"][Kind.Float], 2.2250738585072014e-308)
+    assert_equal(fd_e["big"][Kind.Float], 1.7976931348623157e308)
+    assert_equal(fd_e["long"][Kind.Float], 0.1234567890123456789)
+    assert_equal(fd_e["clinger"][Kind.Float], 129.95)
+
+
 def main() raises:
     TestSuite.discover_tests[__functions_in_module()]().run()
