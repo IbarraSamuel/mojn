@@ -5,6 +5,7 @@ from std.builtin.enum_like import EnumLike
 from std.builtin.rebind import downcast
 from std.builtin.tuple import __TupleLike
 from std.builtin.variadics import TypeList, _MLIR
+from std.collections import Array
 from std.memory import ImmPointer, MaybeUninit, MutPointer, Pointer
 from std.utils import Variant
 
@@ -120,9 +121,10 @@ def _destroy_partial_struct[
 
 
 def _destroy_partial_struct_mask[
-    T: Movable
-](mut storage: MaybeUninit[T], ref initialized: List[Bool]):
-    """Destroy arbitrary initialized fields of a partially built struct."""
+    T: Movable, N: Int
+](mut storage: MaybeUninit[T], ref initialized: Array[UInt64, N]):
+    """Destroy arbitrary initialized fields of a partially built struct using a stack bitmask.
+    """
     comptime Tr = reflect[T]
     comptime field_types = Tr.field_types()
     comptime field_count = Tr.field_count()
@@ -131,7 +133,9 @@ def _destroy_partial_struct_mask[
     comptime for fi in reversed(range(field_count)):
         comptime TYPE = field_types[fi]
         comptime assert conforms_to(TYPE, Deinitable)
-        if initialized[fi]:
+        comptime word = fi >> 6
+        comptime bit = UInt64(1) << UInt64(fi & 63)
+        if (initialized[word] & bit) != 0:
             ref field = Tr.field_ref[fi](struct_ptr[])
             Pointer(to=field).unsafe_deinit_pointee()
 

@@ -11,7 +11,8 @@ from std.builtin.rebind import downcast
 from std.builtin.tuple import __TupleLike
 from std.builtin.variadics import TypeList
 from std.collections import Array, Dict, List, Set, Span
-from std.memory import ImmPointer, MaybeUninit, Pointer
+from std.memory import ImmPointer, MaybeUninit, MutPointer, Pointer, bitcast
+from std.sys.info import size_of
 from std.utils import Variant
 
 from ..result import Result
@@ -111,43 +112,181 @@ struct _DirectReader[origin: ImmOrigin](Movable):
 
     @inline(.always)
     def parse_bool(mut self) raises -> Bool:
-        if self.consume_literal("true"):
-            return True
-        if self.consume_literal("false"):
-            return False
+        self.skip_ws()
+        if self.pos >= self.n:
+            raise Error("Expected JSON boolean.")
+        var b = self.ptr[unsafe_offset=self.pos]
+        if b == Byte(ord("t")):
+            if self.pos + 4 <= self.n and bitcast[DType.uint32, 1](
+                self.ptr.unsafe_load[width=4](self.pos)
+            ) == UInt32(0x65757274):
+                self.pos += 4
+                return True
+        elif b == Byte(ord("f")):
+            if self.pos + 5 <= self.n and bitcast[DType.uint32, 1](
+                self.ptr.unsafe_load[width=4](self.pos + 1)
+            ) == UInt32(0x65736C61):
+                self.pos += 5
+                return False
         raise Error("Expected JSON boolean.")
 
     @inline(.always)
     def parse_int64(mut self) raises -> Int64:
         self.skip_ws()
-        var is_float = False
-        var err_pos = 0
-        var end = scan_number[True](
-            self.ptr, self.pos, self.n, is_float, err_pos
-        )
-        if end < 0 or is_float:
+        var p = self.pos
+        var n = self.n
+        var ptr = self.ptr
+        if p >= n:
             raise Error("Expected JSON integer.")
-        var r = decode_int64(self.data[self.pos : end])
-        if not r.is_ok():
-            raise Error("JSON integer out of Int64 range.")
-        self.pos = end
-        return r.unsafe_take_value()
+
+        var neg = False
+        var b = ptr[unsafe_offset=p]
+        if b == Byte(ord("-")):
+            neg = True
+            p += 1
+            if p >= n:
+                raise Error("Expected JSON integer.")
+            b = ptr[unsafe_offset=p]
+
+        if b == Byte(ord("0")):
+            p += 1
+            if p < n:
+                var nb = ptr[unsafe_offset=p]
+                if (
+                    (nb >= Byte(ord("0")) and nb <= Byte(ord("9")))
+                    or nb == Byte(ord("."))
+                    or nb == Byte(ord("e"))
+                    or nb == Byte(ord("E"))
+                ):
+                    raise Error("Expected JSON integer.")
+            self.pos = p
+            return Int64(0)
+
+        if b < Byte(ord("1")) or b > Byte(ord("9")):
+            raise Error("Expected JSON integer.")
+
+        var num_start = p
+        var acc = UInt64(b - Byte(ord("0")))
+        p += 1
+
+        # Fast path: up to 18 digits can never overflow Int64 (max 19 digits).
+        var fast_end = min(n, num_start + 18)
+        while p < fast_end:
+            var nb = ptr[unsafe_offset=p]
+            var d = nb - Byte(ord("0"))
+            if d > 9:
+                if (
+                    nb == Byte(ord("."))
+                    or nb == Byte(ord("e"))
+                    or nb == Byte(ord("E"))
+                ):
+                    raise Error("Expected JSON integer.")
+                self.pos = p
+                return Int64(UInt64(0) - acc) if neg else Int64(acc)
+            acc = acc * 10 + UInt64(d)
+            p += 1
+
+        # Remaining digits (19th+): overflow-checked path.
+        comptime _I64_MAX_U64: UInt64 = 9223372036854775807
+        comptime _I64_MIN_ABS_U64: UInt64 = 9223372036854775808
+        var limit = _I64_MIN_ABS_U64 if neg else _I64_MAX_U64
+        var lim_div10 = limit // 10
+        var lim_mod10 = limit % 10
+        while p < n:
+            var nb = ptr[unsafe_offset=p]
+            var d_byte = nb - Byte(ord("0"))
+            if d_byte > 9:
+                if (
+                    nb == Byte(ord("."))
+                    or nb == Byte(ord("e"))
+                    or nb == Byte(ord("E"))
+                ):
+                    raise Error("Expected JSON integer.")
+                break
+            var d = UInt64(d_byte)
+            if acc > lim_div10 or (acc == lim_div10 and d > lim_mod10):
+                raise Error("JSON integer out of Int64 range.")
+            acc = acc * 10 + d
+            p += 1
+
+        self.pos = p
+        if neg:
+            if acc == _I64_MIN_ABS_U64:
+                return Int64(-9223372036854775807) - 1
+            return -Int64(acc)
+        return Int64(acc)
 
     @inline(.always)
     def parse_uint64(mut self) raises -> UInt64:
         self.skip_ws()
-        var is_float = False
-        var err_pos = 0
-        var end = scan_number[True](
-            self.ptr, self.pos, self.n, is_float, err_pos
-        )
-        if end < 0 or is_float:
+        var p = self.pos
+        var n = self.n
+        var ptr = self.ptr
+        if p >= n:
             raise Error("Expected JSON unsigned integer.")
-        var r = decode_uint64(self.data[self.pos : end])
-        if not r.is_ok():
-            raise Error("JSON integer out of UInt64 range.")
-        self.pos = end
-        return r.unsafe_take_value()
+
+        var b = ptr[unsafe_offset=p]
+        if b == Byte(ord("0")):
+            p += 1
+            if p < n:
+                var nb = ptr[unsafe_offset=p]
+                if (
+                    (nb >= Byte(ord("0")) and nb <= Byte(ord("9")))
+                    or nb == Byte(ord("."))
+                    or nb == Byte(ord("e"))
+                    or nb == Byte(ord("E"))
+                ):
+                    raise Error("Expected JSON unsigned integer.")
+            self.pos = p
+            return UInt64(0)
+
+        if b < Byte(ord("1")) or b > Byte(ord("9")):
+            raise Error("Expected JSON unsigned integer.")
+
+        var num_start = p
+        var acc = UInt64(b - Byte(ord("0")))
+        p += 1
+
+        # Fast path: up to 19 digits can never overflow UInt64 (max 20 digits).
+        var fast_end = min(n, num_start + 19)
+        while p < fast_end:
+            var nb = ptr[unsafe_offset=p]
+            var d = nb - Byte(ord("0"))
+            if d > 9:
+                if (
+                    nb == Byte(ord("."))
+                    or nb == Byte(ord("e"))
+                    or nb == Byte(ord("E"))
+                ):
+                    raise Error("Expected JSON unsigned integer.")
+                self.pos = p
+                return acc
+            acc = acc * 10 + UInt64(d)
+            p += 1
+
+        comptime _U64_MAX_DIV10: UInt64 = 1844674407370955161
+        comptime _U64_MAX_MOD10: UInt64 = 5
+        while p < n:
+            var nb = ptr[unsafe_offset=p]
+            var d_byte = nb - Byte(ord("0"))
+            if d_byte > 9:
+                if (
+                    nb == Byte(ord("."))
+                    or nb == Byte(ord("e"))
+                    or nb == Byte(ord("E"))
+                ):
+                    raise Error("Expected JSON unsigned integer.")
+                break
+            var d = UInt64(d_byte)
+            if acc > _U64_MAX_DIV10 or (
+                acc == _U64_MAX_DIV10 and d > _U64_MAX_MOD10
+            ):
+                raise Error("JSON integer out of UInt64 range.")
+            acc = acc * 10 + d
+            p += 1
+
+        self.pos = p
+        return acc
 
     @inline(.always)
     def parse_float64(mut self) raises -> Float64:
@@ -264,14 +403,83 @@ struct _DirectReader[origin: ImmOrigin](Movable):
 
 
 @inline(.always)
-def _key_matches_static(
-    raw: Span[Byte, _], has_esc: Bool, target: StaticString
+def _const_u32[s: StaticString, offset: Int]() -> UInt32:
+    var b = s.as_bytes()
+    return (
+        UInt32(b[offset])
+        | (UInt32(b[offset + 1]) << 8)
+        | (UInt32(b[offset + 2]) << 16)
+        | (UInt32(b[offset + 3]) << 24)
+    )
+
+
+@inline(.always)
+def _const_u64[s: StaticString, offset: Int]() -> UInt64:
+    return UInt64(_const_u32[s, offset]()) | (
+        UInt64(_const_u32[s, offset + 4]()) << 32
+    )
+
+
+@inline(.always)
+def _key_matches_comptime[
+    target: StaticString
+](raw: Span[Byte, _], has_esc: Bool) raises -> Bool:
+    comptime TLEN = len(target.as_bytes())
+    if not has_esc:
+        if len(raw) != TLEN:
+            return False
+        var rp = raw.unsafe_ptr()
+        comptime if TLEN == 0:
+            return True
+        elif TLEN == 1:
+            return rp[unsafe_offset=0] == target.as_bytes()[0]
+        elif TLEN == 2:
+            comptime W: UInt16 = UInt16(target.as_bytes()[0]) | (
+                UInt16(target.as_bytes()[1]) << 8
+            )
+            return bitcast[DType.uint16, 1](rp.unsafe_load[width=2](0)) == W
+        elif TLEN == 3:
+            comptime W: UInt16 = UInt16(target.as_bytes()[0]) | (
+                UInt16(target.as_bytes()[1]) << 8
+            )
+            comptime B2: Byte = target.as_bytes()[2]
+            return (
+                bitcast[DType.uint16, 1](rp.unsafe_load[width=2](0)) == W
+                and rp[unsafe_offset=2] == B2
+            )
+        elif TLEN == 4:
+            comptime W = _const_u32[target, 0]()
+            return bitcast[DType.uint32, 1](rp.unsafe_load[width=4](0)) == W
+        elif TLEN <= 7:
+            comptime W0 = _const_u32[target, 0]()
+            comptime W1 = _const_u32[target, TLEN - 4]()
+            return (
+                bitcast[DType.uint32, 1](rp.unsafe_load[width=4](0)) == W0
+                and bitcast[DType.uint32, 1](rp.unsafe_load[width=4](TLEN - 4))
+                == W1
+            )
+        elif TLEN == 8:
+            comptime W = _const_u64[target, 0]()
+            return bitcast[DType.uint64, 1](rp.unsafe_load[width=8](0)) == W
+        elif TLEN <= 16:
+            comptime W0 = _const_u64[target, 0]()
+            comptime W1 = _const_u64[target, TLEN - 8]()
+            return (
+                bitcast[DType.uint64, 1](rp.unsafe_load[width=8](0)) == W0
+                and bitcast[DType.uint64, 1](rp.unsafe_load[width=8](TLEN - 8))
+                == W1
+            )
+        else:
+            var tb = materialize[target]().as_bytes()
+            return _bytes_equal(rp, tb.unsafe_ptr(), TLEN)
+    return _key_matches_escaped_slow(raw, materialize[target]())
+
+
+@inline(.never)
+def _key_matches_escaped_slow(
+    raw: Span[Byte, _], target: StaticString
 ) raises -> Bool:
     var tb = target.as_bytes()
-    if not has_esc:
-        return len(raw) == len(tb) and _bytes_equal(
-            raw.unsafe_ptr(), tb.unsafe_ptr(), len(tb)
-        )
     if len(raw) <= 256:
         var buf = Array[Byte, 256](uninitialized=True)
         var err_msg: StaticString = ""
@@ -288,6 +496,42 @@ def _key_matches_static(
     return len(sb) == len(tb) and _bytes_equal(
         sb.unsafe_ptr(), tb.unsafe_ptr(), len(tb)
     )
+
+
+def _struct_has_any_skipped[T: AnyType]() -> Bool:
+    comptime nfields = reflect[T].field_count()
+    var found = False
+    comptime for fi in range(nfields):
+        comptime if _field_is_skipped[T, fi]():
+            found = True
+    return found
+
+
+@inline(.always)
+def _assign_parsed_field[
+    T: Movable & Deinitable, fi: Int, N: Int
+](
+    mut reader: _DirectReader[_],
+    struct_ptr: MutPointer[T, _],
+    mut initialized: Array[UInt64, N],
+    primary_s: StaticString,
+) raises:
+    comptime r = reflect[T]
+    comptime FT = r.field_types()[fi]
+    comptime assert conforms_to(FT, Movable & Deinitable)
+    comptime FT_MD = downcast[FT, Movable & Deinitable]
+    comptime word = fi >> 6
+    comptime bit = UInt64(1) << UInt64(fi & 63)
+    try:
+        var parsed = _direct_parse[FT_MD](reader)
+        ref field_ref = r.field_ref[fi](struct_ptr[])
+        var fptr = Pointer(to=field_ref).unsafe_bitcast[FT_MD]()
+        if (initialized[word] & bit) != 0:
+            fptr.unsafe_deinit_pointee()
+        fptr.unsafe_write(parsed^)
+        initialized[word] |= bit
+    except err:
+        raise _wrap_field_error(err, primary_s)
 
 
 def _struct_has_any_flatten[T: AnyType]() -> Bool:
@@ -336,8 +580,9 @@ def _direct_parse_struct[
         )
         return doc.take[T]()
 
+    comptime _MASK_WORDS = max(1, (nfields + 63) // 64)
     var storage = MaybeUninit[T]()
-    var initialized = List[Bool](length=nfields, fill=False)
+    var initialized = Array[UInt64, _MASK_WORDS](fill=0)
     var struct_ptr = storage.unsafe_ptr()
 
     try:
@@ -347,45 +592,57 @@ def _direct_parse_struct[
         ):
             reader.pos += 1
         else:
+            var expected_fi = 0
             while True:
                 var k_start, k_len, k_esc = reader.parse_raw_string()
                 var k_raw = reader.data[k_start : k_start + k_len]
                 reader.expect_byte(Byte(ord(":")))
 
                 var matched = False
+                # Fast path: predict JSON keys arrive in struct declaration order.
                 comptime for fi in range(nfields):
                     comptime if not _field_is_skipped[T, fi]():
-                        comptime PRIMARY = _effective_field_name[T, fi]()
-                        var primary_s: StaticString = materialize[PRIMARY]()
-                        var is_hit = _key_matches_static(
-                            k_raw, k_esc, primary_s
-                        )
-                        comptime ALIAS_N = _field_alias_count[T, fi]()
-                        comptime for ai in range(ALIAS_N):
-                            if not is_hit:
-                                comptime ALIAS = _field_alias_at[T, fi, ai]()
-                                is_hit = _key_matches_static(
-                                    k_raw, k_esc, materialize[ALIAS]()
+                        if not matched and expected_fi == fi:
+                            comptime PRIMARY = _effective_field_name[T, fi]()
+                            if _key_matches_comptime[PRIMARY](k_raw, k_esc):
+                                matched = True
+                                expected_fi = fi + 1
+                                _assign_parsed_field[T, fi](
+                                    reader,
+                                    struct_ptr,
+                                    initialized,
+                                    materialize[PRIMARY](),
                                 )
-                        if is_hit:
-                            matched = True
-                            comptime FT = ftypes[fi]
-                            comptime assert conforms_to(
-                                FT, Movable & Deinitable
-                            )
-                            comptime FT_MD = downcast[FT, Movable & Deinitable]
-                            try:
-                                var parsed = _direct_parse[FT_MD](reader)
-                                ref field_ref = r.field_ref[fi](struct_ptr[])
-                                var fptr = Pointer(to=field_ref).unsafe_bitcast[
-                                    FT_MD
+
+                # Fallback: scan remaining fields/aliases with immediate short-circuit.
+                if not matched:
+                    comptime for fi in range(nfields):
+                        comptime if not _field_is_skipped[T, fi]():
+                            if not matched:
+                                comptime PRIMARY = _effective_field_name[
+                                    T, fi
                                 ]()
-                                if initialized[fi]:
-                                    fptr.unsafe_deinit_pointee()
-                                fptr.unsafe_write(parsed^)
-                                initialized[fi] = True
-                            except err:
-                                raise _wrap_field_error(err, primary_s)
+                                var is_hit = _key_matches_comptime[PRIMARY](
+                                    k_raw, k_esc
+                                )
+                                comptime ALIAS_N = _field_alias_count[T, fi]()
+                                comptime for ai in range(ALIAS_N):
+                                    if not is_hit:
+                                        comptime ALIAS = _field_alias_at[
+                                            T, fi, ai
+                                        ]()
+                                        is_hit = _key_matches_comptime[ALIAS](
+                                            k_raw, k_esc
+                                        )
+                                if is_hit:
+                                    matched = True
+                                    expected_fi = fi + 1
+                                    _assign_parsed_field[T, fi](
+                                        reader,
+                                        struct_ptr,
+                                        initialized,
+                                        materialize[PRIMARY](),
+                                    )
 
                 if not matched:
                     comptime if deny_unknown and not has_flat_dict:
@@ -408,46 +665,62 @@ def _direct_parse_struct[
                     raise Error("Expected ',' or '}' in JSON object.")
 
         # Populate skipped, Optional, or defaulted missing fields.
-        comptime for fi in range(nfields):
-            comptime FT = ftypes[fi]
-            comptime assert conforms_to(FT, Movable & Deinitable)
-            comptime FT_MD = downcast[FT, Movable & Deinitable]
-            if not initialized[fi]:
-                ref field_ref = r.field_ref[fi](struct_ptr[])
-                var fptr = Pointer(to=field_ref).unsafe_bitcast[FT_MD]()
-                comptime if _field_is_skipped[
-                    T, fi
-                ]() or _field_has_default_value[
-                    T, fi
-                ]() or _field_has_default_init[
-                    T, fi
-                ]():
-                    _write_field_default[T, fi](fptr)
-                    initialized[fi] = True
-                elif reflect[FT].base_name() == "Optional":
-                    comptime assert conforms_to(FT, EnumLike)
-                    comptime Case1 = TypeList[
-                        Trait=AnyType, downcast[FT, EnumLike]._enum_case_types
-                    ]()[1]
-                    comptime assert conforms_to(Case1, __TupleLike)
-                    comptime Inner = TypeList[
-                        Trait=AnyType,
-                        downcast[Case1, __TupleLike].__element_types,
-                    ]()[0]
-                    comptime assert conforms_to(Inner, Movable & Deinitable)
-                    var none_val = Optional[
-                        downcast[Inner, Movable & Deinitable]
-                    ](None)
-                    fptr.unsafe_write(rebind_var[FT_MD](none_val^))
-                    initialized[fi] = True
-                else:
-                    comptime PRIMARY = _effective_field_name[T, fi]()
-                    raise Error(
-                        String(
-                            t"Missing required JSON field"
-                            t" '{materialize[PRIMARY]()}'."
+        comptime _ALL_POPULATED_FAST = (
+            nfields > 0 and nfields <= 64 and not _struct_has_any_skipped[T]()
+        )
+        comptime _ALL_MASK: UInt64 = (
+            ~UInt64(0) if nfields
+            == 64 else ((UInt64(1) << UInt64(nfields)) - 1)
+        )
+        var need_missing_scan = True
+        comptime if _ALL_POPULATED_FAST:
+            if initialized[0] == _ALL_MASK:
+                need_missing_scan = False
+
+        if need_missing_scan:
+            comptime for fi in range(nfields):
+                comptime FT = ftypes[fi]
+                comptime assert conforms_to(FT, Movable & Deinitable)
+                comptime FT_MD = downcast[FT, Movable & Deinitable]
+                comptime word = fi >> 6
+                comptime bit = UInt64(1) << UInt64(fi & 63)
+                if (initialized[word] & bit) == 0:
+                    ref field_ref = r.field_ref[fi](struct_ptr[])
+                    var fptr = Pointer(to=field_ref).unsafe_bitcast[FT_MD]()
+                    comptime if _field_is_skipped[
+                        T, fi
+                    ]() or _field_has_default_value[
+                        T, fi
+                    ]() or _field_has_default_init[
+                        T, fi
+                    ]():
+                        _write_field_default[T, fi](fptr)
+                        initialized[word] |= bit
+                    elif reflect[FT].base_name() == "Optional":
+                        comptime assert conforms_to(FT, EnumLike)
+                        comptime Case1 = TypeList[
+                            Trait=AnyType,
+                            downcast[FT, EnumLike]._enum_case_types,
+                        ]()[1]
+                        comptime assert conforms_to(Case1, __TupleLike)
+                        comptime Inner = TypeList[
+                            Trait=AnyType,
+                            downcast[Case1, __TupleLike].__element_types,
+                        ]()[0]
+                        comptime assert conforms_to(Inner, Movable & Deinitable)
+                        var none_val = Optional[
+                            downcast[Inner, Movable & Deinitable]
+                        ](None)
+                        fptr.unsafe_write(rebind_var[FT_MD](none_val^))
+                        initialized[word] |= bit
+                    else:
+                        comptime PRIMARY = _effective_field_name[T, fi]()
+                        raise Error(
+                            String(
+                                t"Missing required JSON field"
+                                t" '{materialize[PRIMARY]()}'."
+                            )
                         )
-                    )
     except err:
         reader.depth -= 1
         _destroy_partial_struct_mask(storage, initialized)
@@ -539,7 +812,13 @@ def _direct_parse[
         comptime Elem = downcast[RawElem, Copyable & Deinitable]
         reader.expect_byte(Byte(ord("[")))
         reader.depth += 1
-        var items = List[Elem]()
+        var init_cap = 0
+        if reader.depth == 1:
+            var rem = reader.n - reader.pos
+            if rem > 64:
+                comptime elem_est = max(64, size_of[Elem]() * 2)
+                init_cap = min(8192, max(16, rem // elem_est))
+        var items = List[Elem](capacity=init_cap)
         try:
             reader.skip_ws()
             if not reader.eof() and reader.ptr[

@@ -1,4 +1,4 @@
-"""High-throughput SIMD RFC 8259 JSON serializer (`to_json`, `to_json_pretty`, `write_json`)."""
+"""High-throughput buffered SIMD RFC 8259 JSON serializer (`to_json`, `to_json_pretty`, `write_json`)."""
 
 from std.bit import count_trailing_zeros
 from std.builtin._enum import __Enum, __Union
@@ -7,11 +7,18 @@ from std.builtin.rebind import downcast
 from std.builtin.tuple import __TupleLike
 from std.builtin.variadics import TypeList
 from std.collections import Array, Dict, List, Set, Span
-from std.memory import ImmPointer, pack_bits
+from std.collections.string.string_span import get_static_string
+from std.memory import ImmPointer, Pointer, pack_bits, unsafe_memcpy
 from std.utils import Variant
 
 from ..result import Result
-from ..tape.decode import decode_string_to_writer
+from ..tape.fmt_num import (
+    MAX_FLOAT_BYTES,
+    MAX_INT_BYTES,
+    format_float,
+    format_i64,
+    format_u64,
+)
 from ..tape.node import NO_NODE, Node, NodeFlags, NodeKind
 from .attr import (
     _effective_case_name,
@@ -34,27 +41,38 @@ from .reflection import (
 
 comptime _HEX_LOWER: StaticString = "0123456789abcdef"
 comptime _SIMD_W: Int = 16
+comptime _BUF_CAP: Int = 4096
+comptime _SPACES_64: StaticString = (
+    "                                                                "
+)
 
 
-@inline(.never)
-def _write_json_special_byte(b: Byte, mut writer: Some[Writer]):
-    match b:
-        case == Byte(ord('"')):
-            writer.write('\\"')
-        case == Byte(ord("\\")):
-            writer.write("\\\\")
-        case == Byte(ord("\n")):
-            writer.write("\\n")
-        case == Byte(ord("\r")):
-            writer.write("\\r")
-        case == Byte(ord("\t")):
-            writer.write("\\t")
-        case == Byte(0x08):
-            writer.write("\\b")
-        case == Byte(0x0C):
-            writer.write("\\f")
-        case _:
-            var hex = _HEX_LOWER.unsafe_ptr()
+# --- Compile-time JSON key quoting & escaping ---
+
+
+def _escape_json_key_str(name: StaticString) -> String:
+    """Return the JSON-escaped body of `name` (evaluated at compile time)."""
+    var bytes = name.as_bytes()
+    var n = len(bytes)
+    var hex = _HEX_LOWER.unsafe_ptr()
+    var out = String()
+    for i in range(n):
+        var b = bytes[i]
+        if b == Byte(ord('"')):
+            out += '\\"'
+        elif b == Byte(ord("\\")):
+            out += "\\\\"
+        elif b == Byte(ord("\n")):
+            out += "\\n"
+        elif b == Byte(ord("\r")):
+            out += "\\r"
+        elif b == Byte(ord("\t")):
+            out += "\\t"
+        elif b == Byte(0x08):
+            out += "\\b"
+        elif b == Byte(0x0C):
+            out += "\\f"
+        elif b < Byte(0x20):
             var esc: Array[Byte, 6] = [
                 Byte(ord("\\")),
                 Byte(ord("u")),
@@ -63,54 +81,257 @@ def _write_json_special_byte(b: Byte, mut writer: Some[Writer]):
                 hex[unsafe_offset=Int(b >> 4)],
                 hex[unsafe_offset=Int(b & 0x0F)],
             ]
-            writer.write_string(StringSpan(unsafe_from_utf8=Span(esc)))
+            out += StringSpan(unsafe_from_utf8=Span(esc))
+        else:
+            var ch = b
+            out += StringSpan(
+                unsafe_from_utf8=Span(unsafe_ptr=Pointer(to=ch), length=1)
+            )
+    return out^
+
+
+def _key_token_static[
+    name: StaticString, prefix: StaticString, suffix: StaticString
+]() -> StaticString:
+    return get_static_string[
+        String(prefix) + _escape_json_key_str(name) + String(suffix)
+    ]()
+
+
+def _struct_has_guaranteed_prior_field[T: AnyType, fi: Int]() -> Bool:
+    """Return True if some field `j < fi` is unconditionally emitted."""
+    var found = False
+    comptime for j in range(fi):
+        comptime if (
+            not _field_is_skipped[T, j]()
+            and not _field_is_flattened[T, j]()
+            and not _field_skip_if_none[T, j]()
+            and not _field_skip_if_empty[T, j]()
+        ):
+            found = True
+    return found
+
+
+# --- 4 KB Stack-Buffered Byte Writer ---
+
+
+struct _JsonBuf[W: Writer, origin: MutOrigin](Movable):
+    """4 KB stack-buffered writer minimizing per-byte `Writer` trait calls."""
+
+    var buf: Array[Byte, _BUF_CAP]
+    var pos: Int
+    var out: Pointer[Self.W, Self.origin]
+
+    @inline(.always)
+    def __init__(out self, mut writer: Self.W):
+        self.buf = Array[Byte, _BUF_CAP](uninitialized=True)
+        self.pos = 0
+        self.out = Pointer(to=writer).unsafe_origin_cast[Self.origin]()
+
+    @inline(.always)
+    def flush(mut self):
+        if self.pos > 0:
+            self.out[].write_string(
+                StringSpan(
+                    unsafe_from_utf8=Span(
+                        unsafe_ptr=self.buf.unsafe_ptr(), length=self.pos
+                    )
+                )
+            )
+            self.pos = 0
+
+    @inline(.always)
+    def ensure(mut self, n: Int):
+        if self.pos + n > _BUF_CAP:
+            self.flush()
+
+    @inline(.always)
+    def put_byte(mut self, b: Byte):
+        if self.pos >= _BUF_CAP:
+            self.flush()
+        self.buf.unsafe_ptr()[unsafe_offset=self.pos] = b
+        self.pos += 1
+
+    @inline(.always)
+    def put_bytes(mut self, ptr: ImmPointer[Byte, _], n: Int):
+        if n == 0:
+            return
+        if self.pos + n <= _BUF_CAP:
+            unsafe_memcpy(
+                dest=self.buf.unsafe_ptr().unsafe_offset(self.pos),
+                src=ptr,
+                count=n,
+            )
+            self.pos += n
+            return
+        self.flush()
+        if n <= _BUF_CAP:
+            unsafe_memcpy(dest=self.buf.unsafe_ptr(), src=ptr, count=n)
+            self.pos = n
+        else:
+            self.out[].write_string(
+                StringSpan(unsafe_from_utf8=Span(unsafe_ptr=ptr, length=n))
+            )
+
+    @inline(.always)
+    def put_static[s: StaticString](mut self):
+        comptime N = len(s.as_bytes())
+        comptime if N == 0:
+            return
+        elif N == 1:
+            self.put_byte(s.as_bytes()[0])
+        else:
+            var sp = materialize[s]().as_bytes()
+            self.put_bytes(sp.unsafe_ptr(), N)
+
+    @inline(.always)
+    def put_bool(mut self, v: Bool):
+        self.ensure(5)
+        var p = self.buf.unsafe_ptr().unsafe_offset(self.pos)
+        if v:
+            p[unsafe_offset=0] = Byte(ord("t"))
+            p[unsafe_offset=1] = Byte(ord("r"))
+            p[unsafe_offset=2] = Byte(ord("u"))
+            p[unsafe_offset=3] = Byte(ord("e"))
+            self.pos += 4
+        else:
+            p[unsafe_offset=0] = Byte(ord("f"))
+            p[unsafe_offset=1] = Byte(ord("a"))
+            p[unsafe_offset=2] = Byte(ord("l"))
+            p[unsafe_offset=3] = Byte(ord("s"))
+            p[unsafe_offset=4] = Byte(ord("e"))
+            self.pos += 5
+
+    @inline(.always)
+    def put_null(mut self):
+        self.ensure(4)
+        var p = self.buf.unsafe_ptr().unsafe_offset(self.pos)
+        p[unsafe_offset=0] = Byte(ord("n"))
+        p[unsafe_offset=1] = Byte(ord("u"))
+        p[unsafe_offset=2] = Byte(ord("l"))
+        p[unsafe_offset=3] = Byte(ord("l"))
+        self.pos += 4
+
+    @inline(.always)
+    def put_i64(mut self, v: Int64):
+        self.ensure(MAX_INT_BYTES)
+        self.pos += format_i64(v, self.buf.unsafe_ptr().unsafe_offset(self.pos))
+
+    @inline(.always)
+    def put_u64(mut self, v: UInt64):
+        self.ensure(MAX_INT_BYTES)
+        self.pos += format_u64(v, self.buf.unsafe_ptr().unsafe_offset(self.pos))
+
+    @inline(.always)
+    def put_float[
+        dtype: DType
+    ](mut self, v: Scalar[dtype]) where (
+        dtype == DType.float64 or dtype == DType.float32
+    ):
+        self.ensure(MAX_FLOAT_BYTES)
+        self.pos += format_float[dtype](
+            v, self.buf.unsafe_ptr().unsafe_offset(self.pos)
+        )
+
+    @inline(.always)
+    def put_indent(mut self, spaces: Int):
+        var rem = spaces
+        var sp = _SPACES_64.unsafe_ptr()
+        while rem > 0:
+            var chunk = 64 if rem > 64 else rem
+            self.put_bytes(sp, chunk)
+            rem -= chunk
+
+    @inline(.never)
+    def _put_special_byte(mut self, b: Byte):
+        self.ensure(6)
+        var p = self.buf.unsafe_ptr().unsafe_offset(self.pos)
+        match b:
+            case == Byte(ord('"')):
+                p[unsafe_offset=0] = Byte(ord("\\"))
+                p[unsafe_offset=1] = Byte(ord('"'))
+                self.pos += 2
+            case == Byte(ord("\\")):
+                p[unsafe_offset=0] = Byte(ord("\\"))
+                p[unsafe_offset=1] = Byte(ord("\\"))
+                self.pos += 2
+            case == Byte(ord("\n")):
+                p[unsafe_offset=0] = Byte(ord("\\"))
+                p[unsafe_offset=1] = Byte(ord("n"))
+                self.pos += 2
+            case == Byte(ord("\r")):
+                p[unsafe_offset=0] = Byte(ord("\\"))
+                p[unsafe_offset=1] = Byte(ord("r"))
+                self.pos += 2
+            case == Byte(ord("\t")):
+                p[unsafe_offset=0] = Byte(ord("\\"))
+                p[unsafe_offset=1] = Byte(ord("t"))
+                self.pos += 2
+            case == Byte(0x08):
+                p[unsafe_offset=0] = Byte(ord("\\"))
+                p[unsafe_offset=1] = Byte(ord("b"))
+                self.pos += 2
+            case == Byte(0x0C):
+                p[unsafe_offset=0] = Byte(ord("\\"))
+                p[unsafe_offset=1] = Byte(ord("f"))
+                self.pos += 2
+            case _:
+                var hex = _HEX_LOWER.unsafe_ptr()
+                p[unsafe_offset=0] = Byte(ord("\\"))
+                p[unsafe_offset=1] = Byte(ord("u"))
+                p[unsafe_offset=2] = Byte(ord("0"))
+                p[unsafe_offset=3] = Byte(ord("0"))
+                p[unsafe_offset=4] = hex[unsafe_offset=Int(b >> 4)]
+                p[unsafe_offset=5] = hex[unsafe_offset=Int(b & 0x0F)]
+                self.pos += 6
+
+    @inline(.always)
+    def put_json_string(mut self, bytes: Span[Byte, _]):
+        """Write a JSON-quoted string from UTF-8 bytes with 16-byte SIMD scan.
+        """
+        self.put_byte(Byte(ord('"')))
+        var n = len(bytes)
+        var ptr = bytes.unsafe_ptr()
+        var i = 0
+
+        while i < n:
+            var chunk_start = i
+            while i + _SIMD_W <= n:
+                var v = ptr.unsafe_load[width=_SIMD_W](i)
+                var stop = (
+                    v.eq(Byte(ord('"')))
+                    | v.eq(Byte(ord("\\")))
+                    | v.lt(Byte(0x20))
+                )
+                if not any(stop):
+                    i += _SIMD_W
+                    continue
+                i += Int(count_trailing_zeros(pack_bits(stop)))
+                break
+            while i < n:
+                var b = ptr[unsafe_offset=i]
+                if (
+                    b == Byte(ord('"'))
+                    or b == Byte(ord("\\"))
+                    or b < Byte(0x20)
+                ):
+                    break
+                i += 1
+            if i > chunk_start:
+                self.put_bytes(ptr.unsafe_offset(chunk_start), i - chunk_start)
+            if i >= n:
+                break
+            self._put_special_byte(ptr[unsafe_offset=i])
+            i += 1
+
+        self.put_byte(Byte(ord('"')))
 
 
 def write_json_string(bytes: Span[Byte, _], mut writer: Some[Writer]):
     """Write a JSON-quoted string from UTF-8 bytes using a 16-byte SIMD scan."""
-    writer.write('"')
-    var n = len(bytes)
-    var ptr = bytes.unsafe_ptr()
-    var i = 0
-
-    while i < n:
-        var chunk_start = i
-        while i + _SIMD_W <= n:
-            var v = ptr.unsafe_load[width=_SIMD_W](i)
-            var stop = (
-                v.eq(Byte(ord('"'))) | v.eq(Byte(ord("\\"))) | v.lt(Byte(0x20))
-            )
-            if not any(stop):
-                i += _SIMD_W
-                continue
-            i += Int(count_trailing_zeros(pack_bits(stop)))
-            break
-        while i < n:
-            var b = ptr[unsafe_offset=i]
-            if b == Byte(ord('"')) or b == Byte(ord("\\")) or b < Byte(0x20):
-                break
-            i += 1
-        if i > chunk_start:
-            writer.write_string(
-                StringSpan(
-                    unsafe_from_utf8=Span(
-                        unsafe_ptr=ptr.unsafe_offset(chunk_start),
-                        length=i - chunk_start,
-                    )
-                )
-            )
-        if i >= n:
-            break
-        _write_json_special_byte(ptr[unsafe_offset=i], writer)
-        i += 1
-
-    writer.write('"')
-
-
-@inline(.always)
-def _write_indent(mut writer: Some[Writer], spaces: Int):
-    for _ in range(spaces):
-        writer.write(" ")
+    var jb = _JsonBuf[type_of(writer), origin_of(writer)](writer)
+    jb.put_json_string(bytes)
+    jb.flush()
 
 
 def _is_value_none[T: AnyType](ref val: T) -> Bool:
@@ -127,17 +348,21 @@ def _is_value_empty[T: AnyType](ref val: T) -> Bool:
     elif r.base_name() == "Optional":
         comptime assert conforms_to(T, Boolable)
         return not Bool(rebind[downcast[T, Boolable]](val))
-    elif r.base_name() == "List" or r.base_name() == "Dict" or r.base_name() == "Set":
+    elif (
+        r.base_name() == "List"
+        or r.base_name() == "Dict"
+        or r.base_name() == "Set"
+    ):
         comptime assert conforms_to(T, Sized)
         return len(rebind[downcast[T, Sized]](val)) == 0
     return False
 
 
 def _write_struct_fields[
-    T: AnyType, pretty: Bool
+    T: AnyType, pretty: Bool, known_first_start: Bool = False
 ](
     ref val: T,
-    mut writer: Some[Writer],
+    mut jb: _JsonBuf[_, _],
     mut first: Bool,
     depth: Int,
     indent: Int,
@@ -165,28 +390,32 @@ def _write_struct_fields[
                     ](field)
                     for entry in d.items():
                         if not first:
-                            writer.write(",")
+                            jb.put_byte(Byte(ord(",")))
                         first = False
                         comptime if pretty:
-                            writer.write("\n")
-                            _write_indent(writer, (depth + 1) * indent)
-                        write_json_string(entry.key.as_bytes(), writer)
+                            jb.put_byte(Byte(ord("\n")))
+                            jb.put_indent((depth + 1) * indent)
+                        jb.put_json_string(entry.key.as_bytes())
                         comptime if pretty:
-                            writer.write(": ")
+                            jb.put_static[": "]()
                         else:
-                            writer.write(":")
-                        _write_json_impl[pretty](
-                            entry.value, writer, depth + 1, indent
+                            jb.put_byte(Byte(ord(":")))
+                        _write_json_buf[pretty](
+                            entry.value, jb, depth + 1, indent
                         )
                 elif reflect[FT].is_struct():
-                    _write_struct_fields[FT, pretty](
-                        field, writer, first, depth, indent
+                    _write_struct_fields[FT, pretty, False](
+                        field, jb, first, depth, indent
                     )
                 else:
                     comptime assert (
                         False
                     ), "json_attr.flatten requires a struct or Dict[String, V]"
             else:
+                comptime HAS_SKIP_COND = (
+                    _field_skip_if_none[T, fi]()
+                    or _field_skip_if_empty[T, fi]()
+                )
                 var emit = True
                 comptime if _field_skip_if_none[T, fi]():
                     if _is_value_none(field):
@@ -195,72 +424,92 @@ def _write_struct_fields[
                     if _is_value_empty(field):
                         emit = False
                 if emit:
-                    if not first:
-                        writer.write(",")
-                    first = False
-                    comptime if pretty:
-                        writer.write("\n")
-                        _write_indent(writer, (depth + 1) * indent)
                     comptime fname = _effective_field_name[T, fi]()
-                    write_json_string(materialize[fname]().as_bytes(), writer)
-                    comptime if pretty:
-                        writer.write(": ")
+                    comptime if not pretty:
+                        comptime KEY_ONLY = _key_token_static[
+                            fname, '"', '":'
+                        ]()
+                        comptime SEP_KEY = _key_token_static[
+                            fname, ',"', '":'
+                        ]()
+                        comptime ALWAYS_NOT_FIRST = _struct_has_guaranteed_prior_field[
+                            T, fi
+                        ]()
+                        comptime if ALWAYS_NOT_FIRST:
+                            jb.put_static[SEP_KEY]()
+                            first = False
+                        elif known_first_start and fi == 0:
+                            jb.put_static[KEY_ONLY]()
+                            first = False
+                        else:
+                            if first:
+                                jb.put_static[KEY_ONLY]()
+                                first = False
+                            else:
+                                jb.put_static[SEP_KEY]()
                     else:
-                        writer.write(":")
-                    _write_json_impl[pretty](field, writer, depth + 1, indent)
+                        if not first:
+                            jb.put_byte(Byte(ord(",")))
+                        first = False
+                        jb.put_byte(Byte(ord("\n")))
+                        jb.put_indent((depth + 1) * indent)
+                        comptime PRETTY_KEY = _key_token_static[
+                            fname, '"', '": '
+                        ]()
+                        jb.put_static[PRETTY_KEY]()
+                    _write_json_buf[pretty](field, jb, depth + 1, indent)
 
 
-def _write_json_impl[
+def _write_json_buf[
     T: AnyType, //, pretty: Bool
-](ref val: T, mut writer: Some[Writer], depth: Int, indent: Int):
+](ref val: T, mut jb: _JsonBuf[_, _], depth: Int, indent: Int):
     comptime r = reflect[T]
     comptime bname = r.base_name()
 
     comptime if T == Bool:
-        writer.write("true" if rebind[Bool](val) else "false")
+        jb.put_bool(rebind[Bool](val))
     elif T == Int:
-        writer.write(rebind[Int](val))
+        jb.put_i64(Int64(rebind[Int](val)))
     elif T == Int64:
-        writer.write(rebind[Int64](val))
+        jb.put_i64(rebind[Int64](val))
     elif T == Int32:
-        writer.write(rebind[Int32](val))
+        jb.put_i64(Int64(rebind[Int32](val)))
     elif T == Int16:
-        writer.write(rebind[Int16](val))
+        jb.put_i64(Int64(rebind[Int16](val)))
     elif T == Int8:
-        writer.write(rebind[Int8](val))
+        jb.put_i64(Int64(rebind[Int8](val)))
     elif T == UInt:
-        writer.write(rebind[UInt](val))
+        jb.put_u64(UInt64(rebind[UInt](val)))
     elif T == UInt64:
-        writer.write(rebind[UInt64](val))
+        jb.put_u64(rebind[UInt64](val))
     elif T == UInt32:
-        writer.write(rebind[UInt32](val))
+        jb.put_u64(UInt64(rebind[UInt32](val)))
     elif T == UInt16:
-        writer.write(rebind[UInt16](val))
+        jb.put_u64(UInt64(rebind[UInt16](val)))
     elif T == UInt8:
-        writer.write(rebind[UInt8](val))
+        jb.put_u64(UInt64(rebind[UInt8](val)))
     elif T == Float64:
-        writer.write(rebind[Float64](val))
+        jb.put_float[DType.float64](rebind[Float64](val))
     elif T == Float32:
-        writer.write(rebind[Float32](val))
+        jb.put_float[DType.float32](rebind[Float32](val))
     elif T == String:
-        write_json_string(rebind[String](val).as_bytes(), writer)
+        jb.put_json_string(rebind[String](val).as_bytes())
     elif T == StaticString:
-        write_json_string(rebind[StaticString](val).as_bytes(), writer)
+        jb.put_json_string(rebind[StaticString](val).as_bytes())
     elif bname == "StringSpan":
-        comptime assert conforms_to(T, Writable)
-        var s = String(rebind[downcast[T, Writable]](val))
-        write_json_string(s.as_bytes(), writer)
+        ref sp = rebind[StringSpan[ImmOrigin(origin_of(val))]](val)
+        jb.put_json_string(sp.as_bytes())
     elif T == NoneType:
-        writer.write("null")
+        jb.put_null()
     elif bname == "Optional":
         comptime assert conforms_to(T, Boolable & EnumLike)
         ref opt = rebind[downcast[T, Boolable & EnumLike]](val)
         if not Bool(opt):
-            writer.write("null")
+            jb.put_null()
         else:
             ref pt = opt._unsafe_get_enum_payload[1]()
             comptime assert conforms_to(type_of(pt), __TupleLike)
-            _write_json_impl[pretty](pt[0], writer, depth, indent)
+            _write_json_buf[pretty](pt[0], jb, depth, indent)
     elif bname == "List":
         comptime assert conforms_to(T, Iterable)
         comptime RawElem = downcast[T, Iterable].IteratorType[
@@ -271,20 +520,20 @@ def _write_json_impl[
         ref lst = rebind[List[Elem]](val)
         var n = len(lst)
         if n == 0:
-            writer.write("[]")
+            jb.put_static["[]"]()
             return
-        writer.write("[")
+        jb.put_byte(Byte(ord("[")))
         for i in range(n):
             if i > 0:
-                writer.write(",")
+                jb.put_byte(Byte(ord(",")))
             comptime if pretty:
-                writer.write("\n")
-                _write_indent(writer, (depth + 1) * indent)
-            _write_json_impl[pretty](lst[i], writer, depth + 1, indent)
+                jb.put_byte(Byte(ord("\n")))
+                jb.put_indent((depth + 1) * indent)
+            _write_json_buf[pretty](lst[i], jb, depth + 1, indent)
         comptime if pretty:
-            writer.write("\n")
-            _write_indent(writer, depth * indent)
-        writer.write("]")
+            jb.put_byte(Byte(ord("\n")))
+            jb.put_indent(depth * indent)
+        jb.put_byte(Byte(ord("]")))
     elif bname == "Array":
         comptime assert conforms_to(T, Iterable & Movable & Deinitable)
         comptime RawElem = downcast[T, Iterable].IteratorType[
@@ -295,20 +544,20 @@ def _write_json_impl[
         comptime N = _static_len[downcast[T, Movable & Deinitable]]()
         ref arr = rebind[Array[Elem, N]](val)
         if N == 0:
-            writer.write("[]")
+            jb.put_static["[]"]()
             return
-        writer.write("[")
+        jb.put_byte(Byte(ord("[")))
         for i in range(N):
             if i > 0:
-                writer.write(",")
+                jb.put_byte(Byte(ord(",")))
             comptime if pretty:
-                writer.write("\n")
-                _write_indent(writer, (depth + 1) * indent)
-            _write_json_impl[pretty](arr[i], writer, depth + 1, indent)
+                jb.put_byte(Byte(ord("\n")))
+                jb.put_indent((depth + 1) * indent)
+            _write_json_buf[pretty](arr[i], jb, depth + 1, indent)
         comptime if pretty:
-            writer.write("\n")
-            _write_indent(writer, depth * indent)
-        writer.write("]")
+            jb.put_byte(Byte(ord("\n")))
+            jb.put_indent(depth * indent)
+        jb.put_byte(Byte(ord("]")))
     elif bname == "Set":
         comptime assert conforms_to(T, Iterable)
         comptime RawElem = downcast[T, Iterable].IteratorType[
@@ -322,22 +571,22 @@ def _write_json_impl[
         ]
         ref s = rebind[Set[Elem]](val)
         if len(s) == 0:
-            writer.write("[]")
+            jb.put_static["[]"]()
             return
-        writer.write("[")
+        jb.put_byte(Byte(ord("[")))
         var first = True
         for elem in s:
             if not first:
-                writer.write(",")
+                jb.put_byte(Byte(ord(",")))
             first = False
             comptime if pretty:
-                writer.write("\n")
-                _write_indent(writer, (depth + 1) * indent)
-            _write_json_impl[pretty](elem, writer, depth + 1, indent)
+                jb.put_byte(Byte(ord("\n")))
+                jb.put_indent((depth + 1) * indent)
+            _write_json_buf[pretty](elem, jb, depth + 1, indent)
         comptime if pretty:
-            writer.write("\n")
-            _write_indent(writer, depth * indent)
-        writer.write("]")
+            jb.put_byte(Byte(ord("\n")))
+            jb.put_indent(depth * indent)
+        jb.put_byte(Byte(ord("]")))
     elif bname == "Dict":
         comptime assert conforms_to(T, Iterable)
         comptime K = _DictKeyType[downcast[T, Iterable]]
@@ -346,47 +595,47 @@ def _write_json_impl[
         comptime assert conforms_to(V, Copyable & Deinitable)
         ref d = rebind[Dict[String, downcast[V, Copyable & Deinitable]]](val)
         if len(d) == 0:
-            writer.write("{}")
+            jb.put_static["{}"]()
             return
-        writer.write("{")
+        jb.put_byte(Byte(ord("{")))
         var first = True
         for entry in d.items():
             if not first:
-                writer.write(",")
+                jb.put_byte(Byte(ord(",")))
             first = False
             comptime if pretty:
-                writer.write("\n")
-                _write_indent(writer, (depth + 1) * indent)
-            write_json_string(entry.key.as_bytes(), writer)
+                jb.put_byte(Byte(ord("\n")))
+                jb.put_indent((depth + 1) * indent)
+            jb.put_json_string(entry.key.as_bytes())
             comptime if pretty:
-                writer.write(": ")
+                jb.put_static[": "]()
             else:
-                writer.write(":")
-            _write_json_impl[pretty](entry.value, writer, depth + 1, indent)
+                jb.put_byte(Byte(ord(":")))
+            _write_json_buf[pretty](entry.value, jb, depth + 1, indent)
         comptime if pretty:
-            writer.write("\n")
-            _write_indent(writer, depth * indent)
-        writer.write("}")
+            jb.put_byte(Byte(ord("\n")))
+            jb.put_indent(depth * indent)
+        jb.put_byte(Byte(ord("}")))
     elif conforms_to(T, __TupleLike):
         comptime elts = TypeList[
             Trait=AnyType, downcast[T, __TupleLike].__element_types
         ]()
         ref tup = rebind[downcast[T, __TupleLike]](val)
         comptime if elts.length == 0:
-            writer.write("[]")
+            jb.put_static["[]"]()
             return
-        writer.write("[")
+        jb.put_byte(Byte(ord("[")))
         comptime for i in range(elts.length):
             comptime if i > 0:
-                writer.write(",")
+                jb.put_byte(Byte(ord(",")))
             comptime if pretty:
-                writer.write("\n")
-                _write_indent(writer, (depth + 1) * indent)
-            _write_json_impl[pretty](tup[i], writer, depth + 1, indent)
+                jb.put_byte(Byte(ord("\n")))
+                jb.put_indent((depth + 1) * indent)
+            _write_json_buf[pretty](tup[i], jb, depth + 1, indent)
         comptime if pretty:
-            writer.write("\n")
-            _write_indent(writer, depth * indent)
-        writer.write("]")
+            jb.put_byte(Byte(ord("\n")))
+            jb.put_indent(depth * indent)
+        jb.put_byte(Byte(ord("]")))
     elif conforms_to(T, _VariantConstructible):
         comptime Ts = TypeList[
             Trait=AnyType, downcast[T, _VariantConstructible]._variant_types
@@ -394,7 +643,7 @@ def _write_json_impl[
         ref v = rebind[Variant[*Ts]](r.field_ref[0](val))
         comptime for i in range(Ts.length):
             if v.isa[Ts[i]]():
-                _write_json_impl[pretty](v[Ts[i]], writer, depth, indent)
+                _write_json_buf[pretty](v[Ts[i]], jb, depth, indent)
                 return
     elif _IsFieldlessEnum[T]:
         comptime E = downcast[T, EnumLike]
@@ -404,7 +653,8 @@ def _write_json_impl[
         comptime for ci in range(ncases):
             if disc == ci:
                 comptime cname = _effective_case_name[E, ci]()
-                write_json_string(materialize[cname]().as_bytes(), writer)
+                comptime QUOTED = _key_token_static[cname, '"', '"']()
+                jb.put_static[QUOTED]()
                 return
     elif conforms_to(T, __Union):
         comptime E = downcast[T, __Union]
@@ -430,94 +680,108 @@ def _write_json_impl[
                 comptime if case .Some(tag_key) = tag_opt:
                     comptime if case .Some(content_key) = content_opt:
                         # Adjacently tagged: {"type": "case", "data": payload}
-                        writer.write("{")
+                        jb.put_byte(Byte(ord("{")))
                         comptime if pretty:
-                            writer.write("\n")
-                            _write_indent(writer, (depth + 1) * indent)
-                        write_json_string(
-                            materialize[tag_key]().as_bytes(), writer
-                        )
-                        writer.write(": " if pretty else ":")
-                        write_json_string(
-                            materialize[cname]().as_bytes(), writer
-                        )
+                            jb.put_byte(Byte(ord("\n")))
+                            jb.put_indent((depth + 1) * indent)
+                            comptime TK = _key_token_static[
+                                tag_key, '"', '": '
+                            ]()
+                            jb.put_static[TK]()
+                        else:
+                            comptime TK = _key_token_static[
+                                tag_key, '"', '":'
+                            ]()
+                            jb.put_static[TK]()
+                        comptime CV = _key_token_static[cname, '"', '"']()
+                        jb.put_static[CV]()
                         comptime if elem_ts.length == 1:
-                            writer.write(",")
+                            jb.put_byte(Byte(ord(",")))
                             comptime if pretty:
-                                writer.write("\n")
-                                _write_indent(writer, (depth + 1) * indent)
-                            write_json_string(
-                                materialize[content_key]().as_bytes(), writer
-                            )
-                            writer.write(": " if pretty else ":")
-                            _write_json_impl[pretty](
-                                payload_tup[0], writer, depth + 1, indent
+                                jb.put_byte(Byte(ord("\n")))
+                                jb.put_indent((depth + 1) * indent)
+                                comptime CK = _key_token_static[
+                                    content_key, '"', '": '
+                                ]()
+                                jb.put_static[CK]()
+                            else:
+                                comptime CK = _key_token_static[
+                                    content_key, '"', '":'
+                                ]()
+                                jb.put_static[CK]()
+                            _write_json_buf[pretty](
+                                payload_tup[0], jb, depth + 1, indent
                             )
                         elif elem_ts.length > 1:
-                            writer.write(",")
+                            jb.put_byte(Byte(ord(",")))
                             comptime if pretty:
-                                writer.write("\n")
-                                _write_indent(writer, (depth + 1) * indent)
-                            write_json_string(
-                                materialize[content_key]().as_bytes(), writer
-                            )
-                            writer.write(": " if pretty else ":")
-                            _write_json_impl[pretty](
-                                payload_tup, writer, depth + 1, indent
+                                jb.put_byte(Byte(ord("\n")))
+                                jb.put_indent((depth + 1) * indent)
+                                comptime CK = _key_token_static[
+                                    content_key, '"', '": '
+                                ]()
+                                jb.put_static[CK]()
+                            else:
+                                comptime CK = _key_token_static[
+                                    content_key, '"', '":'
+                                ]()
+                                jb.put_static[CK]()
+                            _write_json_buf[pretty](
+                                payload_tup, jb, depth + 1, indent
                             )
                         comptime if pretty:
-                            writer.write("\n")
-                            _write_indent(writer, depth * indent)
-                        writer.write("}")
+                            jb.put_byte(Byte(ord("\n")))
+                            jb.put_indent(depth * indent)
+                        jb.put_byte(Byte(ord("}")))
                     else:
                         # Internally tagged: {"type": "case", ...struct_fields}
-                        writer.write("{")
+                        jb.put_byte(Byte(ord("{")))
                         var first = False
                         comptime if pretty:
-                            writer.write("\n")
-                            _write_indent(writer, (depth + 1) * indent)
-                        write_json_string(
-                            materialize[tag_key]().as_bytes(), writer
-                        )
-                        writer.write(": " if pretty else ":")
-                        write_json_string(
-                            materialize[cname]().as_bytes(), writer
-                        )
+                            jb.put_byte(Byte(ord("\n")))
+                            jb.put_indent((depth + 1) * indent)
+                            comptime TK = _key_token_static[
+                                tag_key, '"', '": '
+                            ]()
+                            jb.put_static[TK]()
+                        else:
+                            comptime TK = _key_token_static[
+                                tag_key, '"', '":'
+                            ]()
+                            jb.put_static[TK]()
+                        comptime CV = _key_token_static[cname, '"', '"']()
+                        jb.put_static[CV]()
                         comptime if elem_ts.length == 1 and reflect[
                             elem_ts[0]
                         ].is_struct():
-                            _write_struct_fields[elem_ts[0], pretty](
-                                payload_tup[0], writer, first, depth, indent
+                            _write_struct_fields[elem_ts[0], pretty, False](
+                                payload_tup[0], jb, first, depth, indent
                             )
                         comptime if pretty:
-                            writer.write("\n")
-                            _write_indent(writer, depth * indent)
-                        writer.write("}")
+                            jb.put_byte(Byte(ord("\n")))
+                            jb.put_indent(depth * indent)
+                        jb.put_byte(Byte(ord("}")))
                 else:
-                    # Untagged / externally tagged:
-                    # Unit case -> "case_name"; single-payload -> direct payload (untagged)
+                    # Untagged / externally tagged
                     comptime if elem_ts.length == 0:
-                        write_json_string(
-                            materialize[cname]().as_bytes(), writer
-                        )
+                        comptime CV = _key_token_static[cname, '"', '"']()
+                        jb.put_static[CV]()
                     elif elem_ts.length == 1:
-                        _write_json_impl[pretty](
-                            payload_tup[0], writer, depth, indent
+                        _write_json_buf[pretty](
+                            payload_tup[0], jb, depth, indent
                         )
                     else:
-                        _write_json_impl[pretty](
-                            payload_tup, writer, depth, indent
-                        )
+                        _write_json_buf[pretty](payload_tup, jb, depth, indent)
                 return
     elif r.is_struct():
-        writer.write("{")
+        jb.put_byte(Byte(ord("{")))
         var first = True
-        _write_struct_fields[T, pretty](val, writer, first, depth, indent)
+        _write_struct_fields[T, pretty, True](val, jb, first, depth, indent)
         comptime if pretty:
             if not first:
-                writer.write("\n")
-                _write_indent(writer, depth * indent)
-        writer.write("}")
+                jb.put_byte(Byte(ord("\n")))
+                jb.put_indent(depth * indent)
+        jb.put_byte(Byte(ord("}")))
     else:
         comptime assert False, String(t"to_json: unsupported type '{r.name()}'")
 
@@ -525,7 +789,9 @@ def _write_json_impl[
 def write_json[T: AnyType](ref val: T, mut writer: Some[Writer]):
     """Serialize any supported Mojo value or struct to compact RFC 8259 JSON into `writer`.
     """
-    _write_json_impl[False](val, writer, 0, 0)
+    var jb = _JsonBuf[type_of(writer), origin_of(writer)](writer)
+    _write_json_buf[False](val, jb, 0, 0)
+    jb.flush()
 
 
 def write_json_pretty[
@@ -533,13 +799,28 @@ def write_json_pretty[
 ](ref val: T, mut writer: Some[Writer], indent: Int = 2):
     """Serialize any supported Mojo value or struct to pretty-printed RFC 8259 JSON into `writer`.
     """
-    _write_json_impl[True](val, writer, 0, indent)
+    var jb = _JsonBuf[type_of(writer), origin_of(writer)](writer)
+    _write_json_buf[True](val, jb, 0, indent)
+    jb.flush()
+
+
+def _estimate_json_capacity[T: AnyType](ref val: T) -> Int:
+    comptime bname = reflect[T].base_name()
+    comptime if bname == "List":
+        comptime assert conforms_to(T, Sized)
+        var n = len(rebind[downcast[T, Sized]](val))
+        return max(64, n * 64)
+    elif bname == "Dict":
+        comptime assert conforms_to(T, Sized)
+        var n = len(rebind[downcast[T, Sized]](val))
+        return max(64, n * 48)
+    return 128
 
 
 def to_json[T: AnyType](ref val: T) -> String:
     """Serialize any supported Mojo value or struct into a compact RFC 8259 JSON `String`.
     """
-    var out = String()
+    var out = String(capacity_bytes=_estimate_json_capacity(val))
     write_json(val, out)
     return out^
 
@@ -547,7 +828,7 @@ def to_json[T: AnyType](ref val: T) -> String:
 def to_json_pretty[T: AnyType](ref val: T, indent: Int = 2) -> String:
     """Serialize any supported Mojo value or struct into a pretty-printed RFC 8259 JSON `String`.
     """
-    var out = String()
+    var out = String(capacity_bytes=_estimate_json_capacity(val) * 2)
     write_json_pretty(val, out, indent=indent)
     return out^
 
@@ -560,6 +841,88 @@ def try_to_json[T: AnyType](ref val: T) -> Result[String]:
 # --- Tape-node JSON writer (powers `Json.write_to` and `JsonDocument.write_to`) ---
 
 
+def _write_node_as_json_buf[
+    is_eager: Bool
+](
+    doc_ptr: ImmPointer[Byte, _],
+    nodes_ptr: ImmPointer[Node, _],
+    node_idx: UInt32,
+    mut jb: _JsonBuf[_, _],
+):
+    if node_idx == NO_NODE:
+        jb.put_null()
+        return
+    ref n = nodes_ptr[unsafe_offset=Int(node_idx)]
+    match n.kind:
+        case .Null | .Empty:
+            jb.put_null()
+        case .Boolean:
+            jb.put_bool(n.has_flag(NodeFlags.BOOL_TRUE))
+        case .Integer:
+            comptime if is_eager:
+                if n.has_flag(NodeFlags.IS_UNSIGNED):
+                    jb.put_u64(n.unpack_u64())
+                else:
+                    jb.put_i64(Int64(n.unpack_u64()))
+            else:
+                jb.put_bytes(doc_ptr.unsafe_offset(Int(n.start)), Int(n.len))
+        case .Float:
+            comptime if is_eager:
+                var bits = n.unpack_u64()
+                var fv = Pointer(to=bits).unsafe_bitcast[Float64]()[]
+                jb.put_float[DType.float64](fv)
+            else:
+                jb.put_bytes(doc_ptr.unsafe_offset(Int(n.start)), Int(n.len))
+        case .String:
+            comptime if is_eager:
+                var raw = Span(
+                    unsafe_ptr=doc_ptr.unsafe_offset(Int(n.start)),
+                    length=Int(n.len),
+                )
+                jb.put_json_string(raw)
+            else:
+                # Raw source slice already contains valid JSON escapes.
+                jb.put_byte(Byte(ord('"')))
+                jb.put_bytes(doc_ptr.unsafe_offset(Int(n.start)), Int(n.len))
+                jb.put_byte(Byte(ord('"')))
+        case .Array:
+            jb.put_byte(Byte(ord("[")))
+            var curr = n.first_child
+            var first = True
+            while curr != NO_NODE:
+                if not first:
+                    jb.put_byte(Byte(ord(",")))
+                first = False
+                _write_node_as_json_buf[is_eager](doc_ptr, nodes_ptr, curr, jb)
+                curr = nodes_ptr[unsafe_offset=Int(curr)].next_sibling
+            jb.put_byte(Byte(ord("]")))
+        case .Object:
+            jb.put_byte(Byte(ord("{")))
+            var curr = n.first_child
+            var first = True
+            while curr != NO_NODE:
+                if not first:
+                    jb.put_byte(Byte(ord(",")))
+                first = False
+                ref c = nodes_ptr[unsafe_offset=Int(curr)]
+                comptime if is_eager:
+                    var kspan = Span(
+                        unsafe_ptr=doc_ptr.unsafe_offset(Int(c.key_start)),
+                        length=Int(c.key_len),
+                    )
+                    jb.put_json_string(kspan)
+                else:
+                    jb.put_byte(Byte(ord('"')))
+                    jb.put_bytes(
+                        doc_ptr.unsafe_offset(Int(c.key_start)), Int(c.key_len)
+                    )
+                    jb.put_byte(Byte(ord('"')))
+                jb.put_byte(Byte(ord(":")))
+                _write_node_as_json_buf[is_eager](doc_ptr, nodes_ptr, curr, jb)
+                curr = c.next_sibling
+            jb.put_byte(Byte(ord("}")))
+
+
 def _write_node_as_json[
     is_eager: Bool
 ](
@@ -568,92 +931,6 @@ def _write_node_as_json[
     node_idx: UInt32,
     mut writer: Some[Writer],
 ):
-    if node_idx == NO_NODE:
-        writer.write("null")
-        return
-    ref n = nodes_ptr[unsafe_offset=Int(node_idx)]
-    match n.kind:
-        case .Null | .Empty:
-            writer.write("null")
-        case .Boolean:
-            writer.write("true" if n.has_flag(NodeFlags.BOOL_TRUE) else "false")
-        case .Integer:
-            comptime if is_eager:
-                if n.has_flag(NodeFlags.IS_UNSIGNED):
-                    writer.write(n.unpack_u64())
-                else:
-                    writer.write(Int64(n.unpack_u64()))
-            else:
-                writer.write_string(
-                    StringSpan(
-                        unsafe_from_utf8=Span(
-                            unsafe_ptr=doc_ptr.unsafe_offset(Int(n.start)),
-                            length=Int(n.len),
-                        )
-                    )
-                )
-        case .Float:
-            comptime if is_eager:
-                var bits = n.unpack_u64()
-                var fv = Pointer(to=bits).unsafe_bitcast[Float64]()[]
-                writer.write(fv)
-            else:
-                writer.write_string(
-                    StringSpan(
-                        unsafe_from_utf8=Span(
-                            unsafe_ptr=doc_ptr.unsafe_offset(Int(n.start)),
-                            length=Int(n.len),
-                        )
-                    )
-                )
-        case .String:
-            var raw = Span(
-                unsafe_ptr=doc_ptr.unsafe_offset(Int(n.start)),
-                length=Int(n.len),
-            )
-            comptime if is_eager:
-                write_json_string(raw, writer)
-            else:
-                if not n.has_flag(NodeFlags.HAS_ESCAPE):
-                    writer.write('"')
-                    writer.write_string(StringSpan(unsafe_from_utf8=raw))
-                    writer.write('"')
-                else:
-                    # Raw source slice already contains valid JSON escapes.
-                    writer.write('"')
-                    writer.write_string(StringSpan(unsafe_from_utf8=raw))
-                    writer.write('"')
-        case .Array:
-            writer.write("[")
-            var curr = n.first_child
-            var first = True
-            while curr != NO_NODE:
-                if not first:
-                    writer.write(",")
-                first = False
-                _write_node_as_json[is_eager](doc_ptr, nodes_ptr, curr, writer)
-                curr = nodes_ptr[unsafe_offset=Int(curr)].next_sibling
-            writer.write("]")
-        case .Object:
-            writer.write("{")
-            var curr = n.first_child
-            var first = True
-            while curr != NO_NODE:
-                if not first:
-                    writer.write(",")
-                first = False
-                ref c = nodes_ptr[unsafe_offset=Int(curr)]
-                var kspan = Span(
-                    unsafe_ptr=doc_ptr.unsafe_offset(Int(c.key_start)),
-                    length=Int(c.key_len),
-                )
-                comptime if is_eager:
-                    write_json_string(kspan, writer)
-                else:
-                    writer.write('"')
-                    writer.write_string(StringSpan(unsafe_from_utf8=kspan))
-                    writer.write('"')
-                writer.write(":")
-                _write_node_as_json[is_eager](doc_ptr, nodes_ptr, curr, writer)
-                curr = c.next_sibling
-            writer.write("}")
+    var jb = _JsonBuf[type_of(writer), origin_of(writer)](writer)
+    _write_node_as_json_buf[is_eager](doc_ptr, nodes_ptr, node_idx, jb)
+    jb.flush()

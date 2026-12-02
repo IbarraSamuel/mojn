@@ -220,5 +220,78 @@ def test_pretty_printing_and_try_from_json() raises:
     assert_true("port" in bad_err)
 
 
+@fieldwise_init
+struct NumericEdges(Copyable, Equatable, Movable, Writable):
+    var i_min: Int64
+    var i_max: Int64
+    var u_max: UInt64
+    var f_zero: Float64
+    var f_frac: Float64
+    var f_int: Float64
+    var f_small: Float64
+    var f_sci_lo: Float64
+    var f_sci_hi: Float64
+    var flag: Bool
+
+
+def test_numeric_formatting_and_direct_edge_cases() raises:
+    var orig = NumericEdges(
+        i_min=Int64(-9223372036854775807) - 1,
+        i_max=Int64(9223372036854775807),
+        u_max=UInt64(18446744073709551615),
+        f_zero=0.0,
+        f_frac=129.95,
+        f_int=325.0,
+        f_small=0.0001,
+        f_sci_lo=1.25e-5,
+        f_sci_hi=1.23e100,
+        flag=False,
+    )
+    var encoded = to_json(orig)
+    assert_true("-9223372036854775808" in encoded)
+    assert_true("9223372036854775807" in encoded)
+    assert_true("18446744073709551615" in encoded)
+    assert_true("129.95" in encoded)
+    assert_true("325.0" in encoded)
+    assert_true("0.0001" in encoded)
+    assert_true("1.25e-05" in encoded)
+    assert_true("1.23e+100" in encoded)
+
+    # Round-trip in-order
+    var rt = from_json[NumericEdges](encoded)
+    assert_equal(rt, orig)
+
+    # Out-of-order + duplicate key (last-write-wins) in direct from_json
+    var ooo = from_json[TcpEndpoint](
+        '{"port":80,"host":"old","host":"new","port":443}'
+    )
+    assert_equal(ooo.host, "new")
+    assert_equal(ooo.port, 443)
+
+    # Non-finite floats serialize to RFC 8259 null
+    var nan_v = Float64(0.0) / Float64(0.0)
+    var inf_v = Float64(1.0) / Float64(0.0)
+    assert_equal(to_json(nan_v), "null")
+    assert_equal(to_json(inf_v), "null")
+    assert_equal(to_json(-inf_v), "null")
+
+    # Zero-copy StringSpan serialization
+    var raw = String('hello "world"')
+    var sp = StringSpan(raw)
+    assert_equal(to_json(sp), '"hello \\"world\\""')
+
+    # Strict single-pass integer grammar rejections in direct from_json
+    with assert_raises():
+        _ = from_json[Int64]("01")
+    with assert_raises():
+        _ = from_json[Int64]("1.0")
+    with assert_raises():
+        _ = from_json[Int64]("1e2")
+    with assert_raises():
+        _ = from_json[Int64]("9223372036854775808")
+    with assert_raises():
+        _ = from_json[UInt64]("18446744073709551616")
+
+
 def main() raises:
     TestSuite.discover_tests[__functions_in_module()]().run()
