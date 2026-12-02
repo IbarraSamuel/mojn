@@ -139,7 +139,6 @@ jobs:
     needs: [verify-version]
     if: always() && (needs.verify-version.result == 'success' || needs.verify-version.result == 'skipped')
     runs-on: ${{ matrix.target.runs-on }}
-    container: ${{ matrix.target.container }}
     strategy:
       fail-fast: false
       matrix:
@@ -147,12 +146,13 @@ jobs:
         target:
           - name: linux-x86_64
             runs-on: ubuntu-24.04
-            container: quay.io/pypa/manylinux_2_34_x86_64
           - name: linux-aarch64
             runs-on: ubuntu-24.04-arm
-            container: quay.io/pypa/manylinux_2_34_aarch64
     steps:
       - uses: actions/checkout@v4
+
+      - name: Install patchelf
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends patchelf
 
       - uses: astral-sh/setup-uv@v5
         with:
@@ -177,13 +177,29 @@ jobs:
         run: |
           uvx twine check --strict dist/*.whl
           python3 - <<'PY'
-          import glob, zipfile
+          import glob, re, subprocess, zipfile
+
           whl = glob.glob("dist/*.whl")[0]
           print("Wheel:", whl)
           with zipfile.ZipFile(whl) as zf:
               for name in sorted(zf.namelist()):
                   print(" ", name)
               zf.extract("mojn/_mojn.so", "/tmp/inspect-wheel")
+
+          so_path = "/tmp/inspect-wheel/mojn/_mojn.so"
+          ver_out = subprocess.check_output(["readelf", "-V", so_path], text=True)
+          glibc_versions = sorted(
+              {
+                  tuple(int(part) for part in m.groups())
+                  for m in re.finditer(r"Name:\s+GLIBC_(\d+)\.(\d+)", ver_out)
+              }
+          )
+          print("Required GLIBC versions:", [f"{a}.{b}" for a, b in glibc_versions])
+          too_new = [v for v in glibc_versions if v > (2, 34)]
+          if too_new:
+              raise SystemExit(
+                  f"Wheel requires GLIBC > 2.34: {[f'{a}.{b}' for a, b in too_new]}"
+              )
           PY
           readelf -d /tmp/inspect-wheel/mojn/_mojn.so | grep -E "NEEDED|RPATH|RUNPATH"
 
