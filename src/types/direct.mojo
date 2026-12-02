@@ -2,7 +2,13 @@
 
 Skips building an intermediate flat tape or hash index when deserializing
 directly into a known Mojo type `T`. Supports all `json_attr` annotations,
-primitives, containers, `__enum`, `__union`, `OneOf`, and arbitrary structs.
+primitives, zero-copy `StringSpan` borrowed fields, containers, `__enum`,
+`__union`, `OneOf`, and arbitrary structs.
+
+Credits:
+- Compile-time pre-quoted `"key":` speculative direct-matching fast path
+  inspired by Stephen Berry's Glaze C++23 reflection JSON library
+  (https://github.com/stephenberry/glaze, MIT).
 """
 
 from std.builtin._enum import __Enum, __Union
@@ -331,6 +337,16 @@ struct _DirectReader[origin: ImmOrigin](Movable):
         var res = decode_string(raw, NodeFlags.HAS_ESCAPE)
         return res^.take()
 
+    @inline(.always)
+    def parse_string_span(mut self) raises -> StringSpan[Self.origin]:
+        """Borrow an unescaped JSON string as a zero-copy `StringSpan`."""
+        var s_start, s_len, has_esc = self.parse_raw_string()
+        if has_esc:
+            raise Error(
+                "Cannot borrow zero-copy StringSpan from escaped JSON string."
+            )
+        return StringSpan(unsafe_from_utf8=self.data[s_start : s_start + s_len])
+
     def skip_value(mut self) raises:
         self.skip_ws()
         var b = self.peek()
@@ -419,6 +435,96 @@ def _const_u64[s: StaticString, offset: Int]() -> UInt64:
     return UInt64(_const_u32[s, offset]()) | (
         UInt64(_const_u32[s, offset + 4]()) << 32
     )
+
+
+def _qkc_is_plain[target: StaticString]() -> Bool:
+    """Return True if `target` needs no JSON escaping."""
+    var b = target.as_bytes()
+    for i in range(len(b)):
+        var c = b[i]
+        if c == Byte(ord('"')) or c == Byte(ord("\\")) or c < Byte(0x20):
+            return False
+    return True
+
+
+def _qkc_byte[target: StaticString, idx: Int]() -> Byte:
+    """Byte `idx` of the literal `'\"' + target + '\":'`."""
+    comptime klen = len(target.as_bytes())
+    comptime if idx == 0:
+        return Byte(ord('"'))
+    elif idx <= klen:
+        return target.as_bytes()[idx - 1]
+    elif idx == klen + 1:
+        return Byte(ord('"'))
+    else:
+        return Byte(ord(":"))
+
+
+def _qkc_u32[target: StaticString, off: Int]() -> UInt32:
+    return (
+        UInt32(_qkc_byte[target, off]())
+        | (UInt32(_qkc_byte[target, off + 1]()) << 8)
+        | (UInt32(_qkc_byte[target, off + 2]()) << 16)
+        | (UInt32(_qkc_byte[target, off + 3]()) << 24)
+    )
+
+
+def _qkc_u64[target: StaticString, off: Int]() -> UInt64:
+    return UInt64(_qkc_u32[target, off]()) | (
+        UInt64(_qkc_u32[target, off + 4]()) << 32
+    )
+
+
+@inline(.always)
+def _match_quoted_key_colon[
+    target: StaticString
+](ptr: ImmPointer[Byte, _], pos: Int, n: Int) -> Bool:
+    """Speculatively match `'\"' + target + '\":'` directly at `ptr[pos]` in 1-2 word compares.
+    """
+    comptime if not _qkc_is_plain[target]():
+        return False
+    comptime TOTAL = len(target.as_bytes()) + 3
+    if pos + TOTAL > n:
+        return False
+    var p = ptr.unsafe_offset(pos)
+    comptime if TOTAL == 3:
+        return (
+            p[unsafe_offset=0] == Byte(ord('"'))
+            and p[unsafe_offset=1] == Byte(ord('"'))
+            and p[unsafe_offset=2] == Byte(ord(":"))
+        )
+    elif TOTAL == 4:
+        comptime W = _qkc_u32[target, 0]()
+        return bitcast[DType.uint32, 1](p.unsafe_load[width=4](0)) == W
+    elif TOTAL <= 7:
+        comptime W0 = _qkc_u32[target, 0]()
+        comptime W1 = _qkc_u32[target, TOTAL - 4]()
+        return (
+            bitcast[DType.uint32, 1](p.unsafe_load[width=4](0)) == W0
+            and bitcast[DType.uint32, 1](p.unsafe_load[width=4](TOTAL - 4))
+            == W1
+        )
+    elif TOTAL == 8:
+        comptime W = _qkc_u64[target, 0]()
+        return bitcast[DType.uint64, 1](p.unsafe_load[width=8](0)) == W
+    elif TOTAL <= 16:
+        comptime W0 = _qkc_u64[target, 0]()
+        comptime W1 = _qkc_u64[target, TOTAL - 8]()
+        return (
+            bitcast[DType.uint64, 1](p.unsafe_load[width=8](0)) == W0
+            and bitcast[DType.uint64, 1](p.unsafe_load[width=8](TOTAL - 8))
+            == W1
+        )
+    else:
+        comptime FULL_WORDS = (TOTAL - 1) // 8
+        comptime for wi in range(FULL_WORDS):
+            comptime W = _qkc_u64[target, wi * 8]()
+            if bitcast[DType.uint64, 1](p.unsafe_load[width=8](wi * 8)) != W:
+                return False
+        comptime WLAST = _qkc_u64[target, TOTAL - 8]()
+        return (
+            bitcast[DType.uint64, 1](p.unsafe_load[width=8](TOTAL - 8)) == WLAST
+        )
 
 
 @inline(.always)
@@ -582,63 +688,123 @@ def _direct_parse_struct[
         return doc.take[T]()
 
     comptime _MASK_WORDS = max(1, (nfields + 63) // 64)
+    comptime _UNROLLED_FAST = (
+        nfields > 0 and nfields <= 64 and not _struct_has_any_skipped[T]()
+    )
     var storage = MaybeUninit[T]()
     var initialized = Array[UInt64, _MASK_WORDS](fill=0)
     var struct_ptr = storage.unsafe_ptr()
+    var fast_count = 0
 
     try:
-        reader.skip_ws()
-        if not reader.eof() and reader.ptr[unsafe_offset=reader.pos] == Byte(
-            ord("}")
-        ):
-            reader.pos += 1
-        else:
-            var expected_fi = 0
-            while True:
-                var k_start, k_len, k_esc = reader.parse_raw_string()
-                var k_raw = reader.data[k_start : k_start + k_len]
-                reader.expect_byte(Byte(ord(":")))
+        var need_general_loop = True
+        var fast_saw_comma = False
 
-                var matched = False
-                # Fast path: predict JSON keys arrive in struct declaration order.
-                comptime for fi in range(nfields):
-                    comptime if not _field_is_skipped[T, fi]():
-                        if not matched and expected_fi == fi:
-                            comptime PRIMARY = _effective_field_name[T, fi]()
-                            if _key_matches_comptime[PRIMARY](k_raw, k_esc):
-                                matched = True
-                                expected_fi = fi + 1
-                                _assign_parsed_field[T, fi](
-                                    reader,
-                                    struct_ptr,
-                                    initialized,
-                                    materialize[PRIMARY](),
+        comptime if _UNROLLED_FAST:
+            var fast_ok = True
+            comptime for fi in range(nfields):
+                if fast_ok:
+                    comptime if fi > 0:
+                        if reader.pos < reader.n and reader.ptr[
+                            unsafe_offset=reader.pos
+                        ] <= Byte(0x20):
+                            reader.skip_ws()
+                        if reader.pos >= reader.n or reader.ptr[
+                            unsafe_offset=reader.pos
+                        ] != Byte(ord(",")):
+                            fast_ok = False
+                        else:
+                            reader.pos += 1
+                            fast_saw_comma = True
+                    if fast_ok:
+                        if reader.pos < reader.n and reader.ptr[
+                            unsafe_offset=reader.pos
+                        ] <= Byte(0x20):
+                            reader.skip_ws()
+                        comptime PRIMARY = _effective_field_name[T, fi]()
+                        if _match_quoted_key_colon[PRIMARY](
+                            reader.ptr, reader.pos, reader.n
+                        ):
+                            reader.pos += len(PRIMARY.as_bytes()) + 3
+                            fast_saw_comma = False
+                            comptime FT = ftypes[fi]
+                            comptime assert conforms_to(
+                                FT, Movable & Deinitable
+                            )
+                            comptime FT_MD = downcast[FT, Movable & Deinitable]
+                            try:
+                                var parsed = _direct_parse[FT_MD](reader)
+                                ref field_ref = r.field_ref[fi](struct_ptr[])
+                                Pointer(to=field_ref).unsafe_bitcast[
+                                    FT_MD
+                                ]().unsafe_write(parsed^)
+                            except err:
+                                raise _wrap_field_error(
+                                    err, materialize[PRIMARY]()
                                 )
+                            fast_count = fi + 1
+                        else:
+                            fast_ok = False
 
-                # Fallback: scan remaining fields/aliases with immediate short-circuit.
-                if not matched:
-                    var prev_expected = expected_fi
+            if fast_ok:
+                if reader.pos < reader.n and reader.ptr[
+                    unsafe_offset=reader.pos
+                ] <= Byte(0x20):
+                    reader.skip_ws()
+                var sep = reader.peek()
+                if sep == Byte(ord("}")):
+                    reader.pos += 1
+                    reader.depth -= 1
+                    return storage^.unsafe_assume_init()
+                elif sep == Byte(ord(",")):
+                    reader.pos += 1
+                    fast_saw_comma = True
+                    initialized[0] = ~UInt64(0) if nfields == 64 else (
+                        (UInt64(1) << UInt64(nfields)) - 1
+                    )
+                    fast_count = 0
+                else:
+                    raise Error("Expected ',' or '}' in JSON object.")
+            elif fast_count > 0:
+                initialized[0] = (UInt64(1) << UInt64(fast_count)) - 1
+                var expected_after_fast = fast_count
+                fast_count = 0
+                if not fast_saw_comma:
+                    if reader.pos < reader.n and reader.ptr[
+                        unsafe_offset=reader.pos
+                    ] <= Byte(0x20):
+                        reader.skip_ws()
+                    if reader.peek() != Byte(ord("}")):
+                        raise Error("Expected ',' or '}' in JSON object.")
+                    reader.pos += 1
+                    need_general_loop = False
+                _ = expected_after_fast
+
+        if need_general_loop:
+            var enter_loop = True
+            if not fast_saw_comma:
+                reader.skip_ws()
+                if not reader.eof() and reader.ptr[
+                    unsafe_offset=reader.pos
+                ] == Byte(ord("}")):
+                    reader.pos += 1
+                    enter_loop = False
+            if enter_loop:
+                var expected_fi = 0
+                while True:
+                    var k_start, k_len, k_esc = reader.parse_raw_string()
+                    var k_raw = reader.data[k_start : k_start + k_len]
+                    reader.expect_byte(Byte(ord(":")))
+
+                    var matched = False
+                    # Fast path: predict JSON keys arrive in struct declaration order.
                     comptime for fi in range(nfields):
                         comptime if not _field_is_skipped[T, fi]():
-                            if not matched:
+                            if not matched and expected_fi == fi:
                                 comptime PRIMARY = _effective_field_name[
                                     T, fi
                                 ]()
-                                var is_hit = False
-                                if prev_expected != fi:
-                                    is_hit = _key_matches_comptime[PRIMARY](
-                                        k_raw, k_esc
-                                    )
-                                comptime ALIAS_N = _field_alias_count[T, fi]()
-                                comptime for ai in range(ALIAS_N):
-                                    if not is_hit:
-                                        comptime ALIAS = _field_alias_at[
-                                            T, fi, ai
-                                        ]()
-                                        is_hit = _key_matches_comptime[ALIAS](
-                                            k_raw, k_esc
-                                        )
-                                if is_hit:
+                                if _key_matches_comptime[PRIMARY](k_raw, k_esc):
                                     matched = True
                                     expected_fi = fi + 1
                                     _assign_parsed_field[T, fi](
@@ -648,25 +814,60 @@ def _direct_parse_struct[
                                         materialize[PRIMARY](),
                                     )
 
-                if not matched:
-                    comptime if deny_unknown and not has_flat_dict:
-                        var kstr = decode_string(
-                            k_raw, NodeFlags.HAS_ESCAPE
-                        ).take() if k_esc else String(
-                            StringSpan(unsafe_from_utf8=k_raw)
-                        )
-                        raise Error(String(t"Unknown JSON field '{kstr}'."))
-                    reader.skip_value()
+                    # Fallback: scan remaining fields/aliases with immediate short-circuit.
+                    if not matched:
+                        var prev_expected = expected_fi
+                        comptime for fi in range(nfields):
+                            comptime if not _field_is_skipped[T, fi]():
+                                if not matched:
+                                    comptime PRIMARY = _effective_field_name[
+                                        T, fi
+                                    ]()
+                                    var is_hit = False
+                                    if prev_expected != fi:
+                                        is_hit = _key_matches_comptime[PRIMARY](
+                                            k_raw, k_esc
+                                        )
+                                    comptime ALIAS_N = _field_alias_count[
+                                        T, fi
+                                    ]()
+                                    comptime for ai in range(ALIAS_N):
+                                        if not is_hit:
+                                            comptime ALIAS = _field_alias_at[
+                                                T, fi, ai
+                                            ]()
+                                            is_hit = _key_matches_comptime[
+                                                ALIAS
+                                            ](k_raw, k_esc)
+                                    if is_hit:
+                                        matched = True
+                                        expected_fi = fi + 1
+                                        _assign_parsed_field[T, fi](
+                                            reader,
+                                            struct_ptr,
+                                            initialized,
+                                            materialize[PRIMARY](),
+                                        )
 
-                reader.skip_ws()
-                var sep = reader.peek()
-                if sep == Byte(ord(",")):
-                    reader.pos += 1
-                elif sep == Byte(ord("}")):
-                    reader.pos += 1
-                    break
-                else:
-                    raise Error("Expected ',' or '}' in JSON object.")
+                    if not matched:
+                        comptime if deny_unknown and not has_flat_dict:
+                            var kstr = decode_string(
+                                k_raw, NodeFlags.HAS_ESCAPE
+                            ).take() if k_esc else String(
+                                StringSpan(unsafe_from_utf8=k_raw)
+                            )
+                            raise Error(String(t"Unknown JSON field '{kstr}'."))
+                        reader.skip_value()
+
+                    reader.skip_ws()
+                    var sep = reader.peek()
+                    if sep == Byte(ord(",")):
+                        reader.pos += 1
+                    elif sep == Byte(ord("}")):
+                        reader.pos += 1
+                        break
+                    else:
+                        raise Error("Expected ',' or '}' in JSON object.")
 
         # Populate skipped, Optional, or defaulted missing fields.
         comptime _ALL_POPULATED_FAST = (
@@ -727,6 +928,10 @@ def _direct_parse_struct[
                         )
     except err:
         reader.depth -= 1
+        if fast_count > 0:
+            initialized[0] |= ~UInt64(0) if fast_count == 64 else (
+                (UInt64(1) << UInt64(fast_count)) - 1
+            )
         _destroy_partial_struct_mask(storage, initialized)
         storage^.unsafe_forget()
         raise err^
@@ -788,6 +993,9 @@ def _direct_parse[
     elif T == String:
         var s = reader.parse_string()
         return rebind_var[T](s^)
+    elif T == StringSpan[reader.origin]:
+        var sp = reader.parse_string_span()
+        return rebind_var[T](sp)
     elif bname == "Optional":
         comptime assert conforms_to(T, EnumLike)
         comptime Case1 = TypeList[

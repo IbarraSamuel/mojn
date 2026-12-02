@@ -479,6 +479,14 @@ def _parse_hex4_inline(ptr: ImmPointer[Byte, _], pos: Int) -> Int:
 
 
 @inline(.always)
+def _is_8_digits_at(ptr: ImmPointer[Byte, _], p: Int) -> Bool:
+    var v = bitcast[DType.uint64, 1](ptr.unsafe_load[width=8](p))[0]
+    var a = v + 0x4646464646464646
+    var b = v - 0x3030303030303030
+    return ((a | b) & 0x8080808080808080) == 0
+
+
+@inline(.always)
 def scan_number[
     strict: Bool
 ](
@@ -490,7 +498,8 @@ def scan_number[
 ) -> Int:
     """Scan an RFC 8259 JSON number starting at `start`.
 
-    Returns the exclusive end offset, or `-1` on error.
+    Uses SWAR 8-digit / 4-digit fast skipping for long integer and fractional
+    digit runs. Returns the exclusive end offset, or `-1` on error.
     """
     var p = start
     is_float = False
@@ -523,6 +532,9 @@ def scan_number[
         is_float = True
         p += 1
         var frac_start = p
+        if not __is_run_in_comptime_interpreter:
+            while p + 8 <= n and _is_8_digits_at(ptr, p):
+                p += 8
         while p < n and (ptr[unsafe_offset=p] - Byte(ord("0"))) <= 9:
             p += 1
         comptime if strict:

@@ -404,4 +404,48 @@ Tier 2 algorithmic upgrades have been implemented with full attribution to origi
 
 All **18 tests** across `test_parsing.mojo`, `test_views.mojo`, and `test_serde.mojo` (including `test_simd_utf8_and_eisel_lemire_floats` and `test_comptime_parsing`) pass.
 
+---
+
+## 9. Tier 3 Optimization Results (Implemented & Measured on Apple M1)
+
+Tier 3 architectural upgrades have been implemented with full attribution to original authors:
+- [src/tape/stage1.mojo](file:///Users/samuel/coding/mojo/mojson/src/tape/stage1.mojo): **64-byte SIMD Stage-1 structural indexer** (`build_stage1_index`) implementing **simdjson**'s bit-algebra (`_escape_mask`, `_prefix_xor` via `llvm.aarch64.neon.pmull64` / `llvm.x86.pclmulqdq`, combined nibble LUTs `_CLASS_LO`/`_CLASS_HI`, ARM64 NEON `addp` bulk movemask, 8-slot unconditional `_scatter_bits`, fused ASCII-only detection to skip redundant UTF-8 passes on pure-ASCII JSON, and exact `in_string` popcount for `Mode.Eager` arena sizing). Credits: **Geoff Langdale & Daniel Lemire** (`simdjson`, VLDB 2019, Apache-2.0) and **Brian Grenier** (`EmberJson`, Apache-2.0) for Mojo NEON/x86 LLVM intrinsic feature-gating (`_has_feature["aes"]`/`pclmul`, `addp`, comptime guards). Standalone Stage-1 throughput on Apple M1: **4,674 MB/s** (`citm_catalog`), **4,082 MB/s** (`canada`), **3,404 MB/s** (`twitter`).
+- [src/tape/reader.mojo](file:///Users/samuel/coding/mojo/mojson/src/tape/reader.mojo) & [src/tape/lexer.mojo](file:///Users/samuel/coding/mojo/mojson/src/tape/lexer.mojo): Stage-1-indexed zero-whitespace Stage-2 flat-tape builder (`_parse_tape_indexed[strict, eager]`, dispatched for runtime inputs ≥ 128 bytes) with indexed backslash tracking (`_string_has_escape_indexed`), exact Stage-1 string-byte arena sizing for `Mode.Eager`, and SWAR 8-digit fraction skipping in `scan_number`.
+- [src/tape/cursor.mojo](file:///Users/samuel/coding/mojo/mojson/src/tape/cursor.mojo) & [src/__init__.mojo](file:///Users/samuel/coding/mojo/mojson/src/__init__.mojo): **On-Demand `JsonCursor` & RFC 6901 JSON Pointer API** (`open_cursor`, `try_open_cursor`, `query_pointer`, `try_query_pointer`) operating directly over the Stage-1 structural index with O(tokens) bracket-depth fast-skipping (`skip_value`, `skip_rest_of_object`, `skip_rest_of_array`), `find_field`, `at_index`, `at_pointer` (`~1`/`~0` unescaping), `save`/`restore`, and zero-copy `read_string_span` / `raw_span`. Credits: **John Keiser & Daniel Lemire** (`simdjson::ondemand`, SPE 2024, Apache-2.0) and IETF RFC 6901.
+- [src/types/direct.mojo](file:///Users/samuel/coding/mojo/mojson/src/types/direct.mojo): **Zero-copy borrowed `StringSpan[origin]` struct fields** in `from_json[T]` (`parse_string_span`) plus a **compile-time unrolled speculative `"key":` direct-matching fast path** (`_match_quoted_key_colon`) eliminating per-key SIMD `scan_string`, `expect_byte(':')`, and runtime dispatch loops on in-order structs (with seamless bail-out to the general loop for out-of-order, aliased, escaped, whitespace-around-colon, optional/defaulted, or unknown fields). Credits: **Stephen Berry** (`Glaze` C++23 reflection JSON library, MIT).
+
+### Complete Progression: Baseline → Tier 1 → Tier 2 → Tier 3 (Apple M1, AOT `mojo build -O3`)
+
+| Benchmark | Baseline | Tier 1 | Tier 2 | **Tier 3** | Total Speedup | SOTA Comparison (Apple M1) |
+| :--- | ---: | ---: | ---: | ---: | ---: | :--- |
+| **`to_json` (`bench_items`, 5k structs)** | 237 MB/s | 1,725 MB/s | 1,842 – 1,911 MB/s | **1,836 – 1,932 MB/s** | **7.7× – 8.2×** | **+20%–26% faster than `Glaze` (1,538), +70%–78% faster than `sonic-rs` (1,084)** |
+| **`to_json` (`wide_struct`, 16 fields)** | 271 MB/s | 1,936 MB/s | 2,003 – 2,063 MB/s | **1,978 – 2,063 MB/s** | **7.3× – 7.6×** | **~2.0 GB/s; +44%–50% faster than `sonic-rs` (1,378)** |
+| **`to_json` (`escaped_strings`)** | 592 MB/s | 1,680 MB/s | 1,827 – 1,872 MB/s | **1,815 – 1,872 MB/s** | **3.1× – 3.2×** | **+33%–37% faster than `serde_json` (1,365)** |
+| **`from_json` (`bench_items`, owned `String`)** | 463 MB/s | 748 MB/s | 834 – 847 MB/s | **1,191 – 1,282 MB/s** | **2.57× – 2.77×** | **Matches / beats `Glaze` (1,203) & 2.0× faster than `sonic-rs` (608) & `serde_json` (599)!** |
+| **`from_json_borrowed` (`bench_items`, `StringSpan`)** | — | — | — | **1,266 MB/s** *(0.326 ms)* | **2.73×** vs baseline | **Beats C++23 `Glaze` (1,203 MB/s)! Zero heap allocations for strings** |
+| **`from_json` (`wide_struct`, owned `String`)** | 518 MB/s | 837 MB/s | 954 MB/s | **1,374 – 1,379 MB/s** | **2.66×** | **1.93× faster than `sonic-rs` (714) & 2.15× faster than `serde_json` (640)!** |
+| **`from_json_borrowed` (`wide_struct`, `StringSpan`)** | — | — | — | **1,589 MB/s** *(0.216 ms)* | **3.07×** vs baseline | **Beats C++23 `Glaze` (1,557 MB/s)!** |
+| **`from_json` (`bench_items_ooo`, reversed)** | 445 MB/s | 759 MB/s | 829 – 840 MB/s | **796 – 812 MB/s** | **1.79× – 1.82×** | **+31%–33% faster than `sonic-rs` (609) & `serde_json` (616)** |
+| **`parse_json[Strict]` (`citm_catalog`)** | 1,293 MB/s | 1,525 MB/s | 1,591 – 1,737 MB/s | **1,969 – 2,429 MB/s** | **1.52× – 1.88×** | **3.2×–3.9× faster than `serde_json` (625); ~70% of `yyjson` (3,447)** |
+| **`parse_json[Trusted]` (`citm_catalog`)** | 1,355 MB/s | 1,550 MB/s | 1,680 MB/s | **2,322 – 2,466 MB/s** | **1.71× – 1.82×** | **Over 2.3–2.4 GB/s full flat-tape build!** |
+| **`parse_json[Eager]` (`citm_catalog`)** | 1,027 MB/s | 1,177 MB/s | 1,589 MB/s | **2,096 – 2,213 MB/s** | **2.04× – 2.15×** | **Over 2.1 GB/s fully-owned eager tape!** |
+| **`parse_json[Strict]` (`twitter.json`)** | 912 MB/s | 1,053 MB/s | 1,340 – 1,418 MB/s | **1,383 – 1,578 MB/s** | **1.52× – 1.73×** | **3.1×–3.5× faster than `serde_json` (451)** |
+| **`parse_json[Trusted]` (`twitter.json`)** | 1,060 MB/s | 1,180 MB/s | 1,500 MB/s | **1,950 – 2,042 MB/s** | **1.84× – 1.93×** | **Over 2.0 GB/s full tape parse!** |
+| **`parse_json[Trusted]` (`escaped_strings`)** | 1,100 MB/s | 1,200 MB/s | 1,450 MB/s | **2,546 – 2,684 MB/s** | **2.31× – 2.44×** | **Over 2.6 GB/s via Stage-1 backslash index!** |
+| **`parse_json[Strict]` (`bench_items`)** | 674 MB/s | 720 MB/s | 780 MB/s | **938 – 943 MB/s** | **1.40×** | `parse_json[Trusted]` reaches **1,009 MB/s** |
+| **`parse_json[Strict]` (`canada.json`)** | 495 MB/s | 550 MB/s | 690 MB/s | **854 – 878 MB/s** | **1.73× – 1.77×** | `parse_json[Trusted]` reaches **898 MB/s** |
+| **On-Demand `open_cursor[Strict]` (`twitter` sparse)** | 909 MB/s *(full DOM)* | — | — | **2,312 – 2,700 MB/s** *(0.234–0.273 ms)* | **2.5× – 3.0×** | Strict UTF-8 + ctrl + escape validation + sparse query |
+| **On-Demand `open_cursor[Trusted]` (`twitter` sparse)** | 909 MB/s *(full DOM)* | — | — | **3,428 – 3,819 MB/s** *(0.165–0.184 ms)* | **3.8× – 4.2×** | **72%–80% of C++ `simdjson::ondemand` (4,751 MB/s / 0.133 ms)!** |
+| **RFC 6901 `query_pointer[Strict]` (`/statuses/99/...`)** | 909 MB/s *(full DOM)* | — | — | **2,676 – 3,035 MB/s** *(0.208–0.236 ms)* | **2.9× – 3.3×** | **3.0 GB/s** direct JSON Pointer extraction |
+| **RFC 6901 `query_pointer[Trusted]` (`/statuses/99/...`)** | 909 MB/s *(full DOM)* | — | — | **3,922 – 4,047 MB/s** *(0.156–0.161 ms)* | **4.3× – 4.5×** | **Over 4.0 GB/s in pure Mojo!** |
+
+### Summary of Where `mojson` Now Stands vs. SOTA (Apple M1)
+- **Reflection Serialization (`to_json`)**: **1,836–2,063 MB/s** — **beats C++23 `Glaze` (1,538 on `bench_items`), beats Rust `sonic-rs` (1,084 / 1,378), and beats Rust `serde_json` (780 / 969) by 2.0×–2.5×**.
+- **Reflection Deserialization (`from_json`)**: **1,191–1,589 MB/s** — **matches/beats C++23 `Glaze` (1,203 on `bench_items`, 1,557 on `wide_struct` with borrowed `StringSpan`) and beats Rust `sonic-rs` (608 / 714) & `serde_json` (599 / 640) by ~2.0×–2.5×**.
+- **On-Demand Sparse Query & RFC 6901 Pointer**: **2.3–4.0+ GB/s** — **within ~0.03 ms of C++ `simdjson::ondemand` (4.75 GB/s)** in pure Mojo with zero C/C++ FFI.
+- **Full Flat-Tape Parsing (`parse_json`)**: **1.4–2.7 GB/s** on real-world JSON (`citm_catalog`, `twitter`, `escaped_strings`) — **3×–4× faster than Rust `serde_json`**, while maintaining Mojo's rich 32-byte indexed `Node` DOM with `KeyIndex` O(1) lookups (> 21 GB/s DOM reads).
+
+All **20 tests** across `test_parsing.mojo`, `test_views.mojo`, and `test_serde.mojo` (including Stage-1 64-byte boundary stress tests, On-Demand `JsonCursor` & RFC 6901 Pointer tests, unrolled direct fast-path bail-out tests, and zero-copy borrowed `StringSpan` struct tests) pass.
+
+
 

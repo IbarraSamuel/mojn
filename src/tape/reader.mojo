@@ -16,8 +16,16 @@ from .decode import (
 )
 from .fast_float import parse_float64_at
 from .key_index import KeyIndex
-from .lexer import is_valid_utf8_fast, scan_number, scan_string, skip_ws
+from .lexer import (
+    _parse_hex4_inline,
+    is_valid_utf8_fast,
+    is_ws,
+    scan_number,
+    scan_string,
+    skip_ws,
+)
 from .node import KeySeg, NO_NODE, Node, NodeFlags, NodeKind
+from .stage1 import build_stage1_index
 
 comptime MAX_JSON_DEPTH: Int = 512
 comptime _ARRAY_SLOT_THRESHOLD: Int = 8
@@ -308,6 +316,893 @@ def _stage_eager_bytes(
     return (UInt32(dst_start), UInt32(written), first_b)
 
 
+@inline(.never)
+def _validate_string_escapes(
+    ptr: ImmPointer[Byte, _], start: Int, close_q: Int, mut err_pos: Int
+) -> Bool:
+    """Strict RFC 8259 escape & UTF-16 surrogate validator for a Stage-1 string body.
+    """
+    var p = start
+    while p < close_q:
+        var b = ptr[unsafe_offset=p]
+        if b == Byte(ord("\\")):
+            p += 1
+            if p >= close_q:
+                err_pos = p - 1
+                return False
+            var esc = ptr[unsafe_offset=p]
+            if (
+                esc == Byte(ord('"'))
+                or esc == Byte(ord("\\"))
+                or esc == Byte(ord("/"))
+                or esc == Byte(ord("b"))
+                or esc == Byte(ord("f"))
+                or esc == Byte(ord("n"))
+                or esc == Byte(ord("r"))
+                or esc == Byte(ord("t"))
+            ):
+                p += 1
+            elif esc == Byte(ord("u")):
+                if p + 4 >= close_q:
+                    err_pos = p
+                    return False
+                var cp = _parse_hex4_inline(ptr, p + 1)
+                if cp < 0:
+                    err_pos = p + 1
+                    return False
+                p += 5
+                if cp >= 0xD800 and cp <= 0xDBFF:
+                    if (
+                        p + 6 > close_q
+                        or ptr[unsafe_offset=p] != Byte(ord("\\"))
+                        or ptr[unsafe_offset=p + 1] != Byte(ord("u"))
+                    ):
+                        err_pos = p
+                        return False
+                    var lo = _parse_hex4_inline(ptr, p + 2)
+                    if lo < 0xDC00 or lo > 0xDFFF:
+                        err_pos = p + 2
+                        return False
+                    p += 6
+                elif cp >= 0xDC00 and cp <= 0xDFFF:
+                    err_pos = p - 4
+                    return False
+            else:
+                err_pos = p
+                return False
+        else:
+            p += 1
+    return True
+
+
+@inline(.always)
+def _string_has_escape_indexed(
+    open_q: UInt32,
+    close_q: UInt32,
+    bs_ptr: ImmPointer[UInt32, _],
+    bs_len: Int,
+    mut bs_cursor: Int,
+) -> Bool:
+    if bs_len == 0:
+        return False
+    while bs_cursor < bs_len and bs_ptr[unsafe_offset=bs_cursor] <= open_q:
+        bs_cursor += 1
+    return bs_cursor < bs_len and bs_ptr[unsafe_offset=bs_cursor] < close_q
+
+
+def _parse_tape_indexed[
+    strict: Bool, eager: Bool
+](data: Span[Byte, _]) -> Result[_ParsedTape]:
+    """Stage-1 SIMD structural index + zero-whitespace Stage-2 flat-tape builder.
+    """
+    var n = len(data)
+    var ptr = data.unsafe_ptr()
+
+    var s1 = build_stage1_index[
+        check_ctrl=strict,
+        track_backslashes=True,
+        count_string_bytes=eager,
+    ](ptr, n)
+    if s1.unclosed_string:
+        return .Err(_make_parse_error(data, n, "Unterminated JSON string."))
+    comptime if strict:
+        if s1.has_string_ctrl:
+            return .Err(
+                _make_parse_error(
+                    data, 0, "Unescaped control character in JSON string."
+                )
+            )
+        if s1.has_non_ascii:
+            if not is_valid_utf8_fast(data):
+                return .Err(
+                    Error("JSON parse error: input is not valid UTF-8.")
+                )
+
+    var n_toks = len(s1.positions)
+    if n_toks == 0:
+        return .Err(_make_parse_error(data, 0, "Empty JSON input."))
+
+    var pos_ptr = s1.positions.unsafe_ptr()
+    var bs_len = len(s1.backslashes)
+    var bs_ptr = s1.backslashes.unsafe_ptr()
+    var bs_cursor = 0
+
+    # Proven upper bound: any JSON value with T tokens has <= (T + 1) // 2 nodes,
+    # plus at most MAX_JSON_DEPTH unclosed containers before depth error.
+    var est_nodes = max(16, min(n // 12, (n_toks + 1) // 2 + 1))
+    var nodes = List[Node](capacity=est_nodes)
+    var key_index = KeyIndex()
+    var array_slots = List[UInt32]()
+    var stack = List[_Frame](capacity=32)
+    var esc_scratch = String()
+
+    var arena_cap = max(1, s1.string_bytes) if eager else 0
+    var arena = List[Byte](capacity=arena_cap)
+    var arena_pos = 0
+    comptime if eager:
+        arena.resize(unsafe_uninit_length=arena_cap)
+
+    var has_pending_key = False
+    var pending_key = KeySeg()
+    var ti = 0
+
+    while True:
+        var pos = Int(pos_ptr[unsafe_offset=ti])
+        var b = ptr[unsafe_offset=pos]
+        var node_idx = UInt32(len(nodes))
+
+        var k_start = pending_key.start if has_pending_key else UInt32(0)
+        var k_len = pending_key.len if has_pending_key else UInt32(0)
+        var k_tag = pending_key.first_byte if has_pending_key else UInt8(0)
+        var k_flags = NodeFlags.HAS_ESCAPE if (
+            has_pending_key and pending_key.has_escape
+        ) else UInt8(0)
+
+        var opened_container = False
+
+        if b == Byte(ord("{")):
+            if len(stack) >= MAX_JSON_DEPTH:
+                return .Err(
+                    _make_parse_error(
+                        data, pos, "Maximum nesting depth exceeded."
+                    )
+                )
+            nodes.append(
+                Node(
+                    kind=NodeKind.Object,
+                    flags=0,
+                    key_flags=k_flags,
+                    key_tag=k_tag,
+                    start=UInt32(pos),
+                    len=0,
+                    key_start=k_start,
+                    key_len=k_len,
+                )
+            )
+            if len(stack) > 0:
+                ref top = stack[len(stack) - 1]
+                if top.is_object:
+                    comptime if eager:
+                        var key_buf = Span(
+                            unsafe_ptr=arena.unsafe_ptr(), length=arena_cap
+                        )
+                        key_index.index_child(
+                            top.node_idx,
+                            pending_key,
+                            node_idx,
+                            nodes,
+                            key_buf,
+                            esc_scratch,
+                        )
+                    else:
+                        key_index.index_child(
+                            top.node_idx,
+                            pending_key,
+                            node_idx,
+                            nodes,
+                            data,
+                            esc_scratch,
+                        )
+                _link_child(nodes, top.node_idx, node_idx, top.contiguous)
+            has_pending_key = False
+            ti += 1
+            if ti >= n_toks:
+                return .Err(
+                    _make_parse_error(
+                        data, n, "Unexpected end of input; unclosed object."
+                    )
+                )
+            var next_pos = Int(pos_ptr[unsafe_offset=ti])
+            if ptr[unsafe_offset=next_pos] == Byte(ord("}")):
+                ti += 1
+            else:
+                stack.append(_Frame(node_idx, True, False))
+                if ptr[unsafe_offset=next_pos] != Byte(ord('"')):
+                    return .Err(
+                        _make_parse_error(
+                            data, next_pos, "Expected object key string or '}'."
+                        )
+                    )
+                if ti + 1 >= n_toks:
+                    return .Err(
+                        _make_parse_error(
+                            data,
+                            next_pos,
+                            "Unterminated or invalid object key string.",
+                        )
+                    )
+                var close_q = Int(pos_ptr[unsafe_offset=ti + 1])
+                if ptr[unsafe_offset=close_q] != Byte(ord('"')):
+                    return .Err(
+                        _make_parse_error(
+                            data,
+                            close_q,
+                            "Unterminated or invalid object key string.",
+                        )
+                    )
+                var ks = next_pos + 1
+                var kl = close_q - ks
+                var has_esc = _string_has_escape_indexed(
+                    UInt32(next_pos),
+                    UInt32(close_q),
+                    bs_ptr,
+                    bs_len,
+                    bs_cursor,
+                )
+                comptime if strict:
+                    if has_esc:
+                        var err_pos = 0
+                        if not _validate_string_escapes(
+                            ptr, ks, close_q, err_pos
+                        ):
+                            return .Err(
+                                _make_parse_error(
+                                    data,
+                                    err_pos,
+                                    "Invalid escape in object key string.",
+                                )
+                            )
+                comptime if eager:
+                    var a_start, a_len, a_first = _stage_eager_bytes(
+                        ptr, ks, kl, has_esc, arena.unsafe_ptr(), arena_pos
+                    )
+                    pending_key = KeySeg(a_start, a_len, a_first, False)
+                else:
+                    var kfirst = ptr[unsafe_offset=ks] if kl > 0 else Byte(0)
+                    pending_key = KeySeg(
+                        UInt32(ks), UInt32(kl), kfirst, has_esc
+                    )
+                has_pending_key = True
+                ti += 2
+                if ti >= n_toks or ptr[
+                    unsafe_offset=Int(pos_ptr[unsafe_offset=ti])
+                ] != Byte(ord(":")):
+                    var ep = (
+                        Int(pos_ptr[unsafe_offset=ti]) if ti < n_toks else n
+                    )
+                    return .Err(
+                        _make_parse_error(
+                            data, ep, "Expected ':' after object key."
+                        )
+                    )
+                ti += 1
+                if ti >= n_toks:
+                    return .Err(
+                        _make_parse_error(
+                            data, n, "Unexpected end of input after ':'."
+                        )
+                    )
+                opened_container = True
+
+        elif b == Byte(ord("[")):
+            if len(stack) >= MAX_JSON_DEPTH:
+                return .Err(
+                    _make_parse_error(
+                        data, pos, "Maximum nesting depth exceeded."
+                    )
+                )
+            nodes.append(
+                Node(
+                    kind=NodeKind.Array,
+                    flags=0,
+                    key_flags=k_flags,
+                    key_tag=k_tag,
+                    start=UInt32(pos),
+                    len=0,
+                    key_start=k_start,
+                    key_len=k_len,
+                )
+            )
+            if len(stack) > 0:
+                ref top = stack[len(stack) - 1]
+                if top.is_object:
+                    comptime if eager:
+                        var key_buf = Span(
+                            unsafe_ptr=arena.unsafe_ptr(), length=arena_cap
+                        )
+                        key_index.index_child(
+                            top.node_idx,
+                            pending_key,
+                            node_idx,
+                            nodes,
+                            key_buf,
+                            esc_scratch,
+                        )
+                    else:
+                        key_index.index_child(
+                            top.node_idx,
+                            pending_key,
+                            node_idx,
+                            nodes,
+                            data,
+                            esc_scratch,
+                        )
+                _link_child(nodes, top.node_idx, node_idx, top.contiguous)
+            has_pending_key = False
+            ti += 1
+            if ti >= n_toks:
+                return .Err(
+                    _make_parse_error(
+                        data, n, "Unexpected end of input inside array."
+                    )
+                )
+            if ptr[unsafe_offset=Int(pos_ptr[unsafe_offset=ti])] == Byte(
+                ord("]")
+            ):
+                ti += 1
+            else:
+                stack.append(_Frame(node_idx, False, True))
+                opened_container = True
+
+        elif b == Byte(ord('"')):
+            if ti + 1 >= n_toks:
+                return .Err(
+                    _make_parse_error(
+                        data, pos, "Unterminated or invalid JSON string."
+                    )
+                )
+            var close_q = Int(pos_ptr[unsafe_offset=ti + 1])
+            if ptr[unsafe_offset=close_q] != Byte(ord('"')):
+                return .Err(
+                    _make_parse_error(
+                        data, close_q, "Unterminated or invalid JSON string."
+                    )
+                )
+            var s_start = pos + 1
+            var s_len = close_q - s_start
+            var has_esc = _string_has_escape_indexed(
+                UInt32(pos), UInt32(close_q), bs_ptr, bs_len, bs_cursor
+            )
+            comptime if strict:
+                if has_esc:
+                    var err_pos = 0
+                    if not _validate_string_escapes(
+                        ptr, s_start, close_q, err_pos
+                    ):
+                        return .Err(
+                            _make_parse_error(
+                                data, err_pos, "Invalid escape in JSON string."
+                            )
+                        )
+            comptime if eager:
+                var a_start, a_len, _ = _stage_eager_bytes(
+                    ptr, s_start, s_len, has_esc, arena.unsafe_ptr(), arena_pos
+                )
+                nodes.append(
+                    Node(
+                        kind=NodeKind.String,
+                        flags=0,
+                        key_flags=k_flags,
+                        key_tag=k_tag,
+                        start=a_start,
+                        len=a_len,
+                        key_start=k_start,
+                        key_len=k_len,
+                    )
+                )
+            else:
+                nodes.append(
+                    Node(
+                        kind=NodeKind.String,
+                        flags=NodeFlags.HAS_ESCAPE if has_esc else 0,
+                        key_flags=k_flags,
+                        key_tag=k_tag,
+                        start=UInt32(s_start),
+                        len=UInt32(s_len),
+                        key_start=k_start,
+                        key_len=k_len,
+                    )
+                )
+            if len(stack) > 0:
+                ref top = stack[len(stack) - 1]
+                if top.is_object:
+                    comptime if eager:
+                        var key_buf = Span(
+                            unsafe_ptr=arena.unsafe_ptr(), length=arena_cap
+                        )
+                        key_index.index_child(
+                            top.node_idx,
+                            pending_key,
+                            node_idx,
+                            nodes,
+                            key_buf,
+                            esc_scratch,
+                        )
+                    else:
+                        key_index.index_child(
+                            top.node_idx,
+                            pending_key,
+                            node_idx,
+                            nodes,
+                            data,
+                            esc_scratch,
+                        )
+                _link_child(nodes, top.node_idx, node_idx, top.contiguous)
+            has_pending_key = False
+            ti += 2
+
+        elif b == Byte(ord("t")):
+            ti += 1
+            comptime if strict:
+                var end_pos = pos + 4
+                var next_p = (
+                    Int(pos_ptr[unsafe_offset=ti]) if ti < n_toks else n
+                )
+                if not _match_true(ptr, pos, n) or (
+                    end_pos != next_p
+                    and (
+                        end_pos > next_p
+                        or not is_ws(ptr[unsafe_offset=end_pos])
+                    )
+                ):
+                    return .Err(
+                        _make_parse_error(
+                            data, pos, "Invalid literal; expected 'true'."
+                        )
+                    )
+            else:
+                if pos + 4 > n:
+                    return .Err(
+                        _make_parse_error(
+                            data, pos, "Truncated 'true' literal."
+                        )
+                    )
+            nodes.append(
+                Node(
+                    kind=NodeKind.Boolean,
+                    flags=NodeFlags.BOOL_TRUE,
+                    key_flags=k_flags,
+                    key_tag=k_tag,
+                    start=UInt32(pos),
+                    len=4,
+                    key_start=k_start,
+                    key_len=k_len,
+                )
+            )
+            if len(stack) > 0:
+                ref top = stack[len(stack) - 1]
+                if top.is_object:
+                    comptime if eager:
+                        var key_buf = Span(
+                            unsafe_ptr=arena.unsafe_ptr(), length=arena_cap
+                        )
+                        key_index.index_child(
+                            top.node_idx,
+                            pending_key,
+                            node_idx,
+                            nodes,
+                            key_buf,
+                            esc_scratch,
+                        )
+                    else:
+                        key_index.index_child(
+                            top.node_idx,
+                            pending_key,
+                            node_idx,
+                            nodes,
+                            data,
+                            esc_scratch,
+                        )
+                _link_child(nodes, top.node_idx, node_idx, top.contiguous)
+            has_pending_key = False
+
+        elif b == Byte(ord("f")):
+            ti += 1
+            comptime if strict:
+                var end_pos = pos + 5
+                var next_p = (
+                    Int(pos_ptr[unsafe_offset=ti]) if ti < n_toks else n
+                )
+                if not _match_false(ptr, pos, n) or (
+                    end_pos != next_p
+                    and (
+                        end_pos > next_p
+                        or not is_ws(ptr[unsafe_offset=end_pos])
+                    )
+                ):
+                    return .Err(
+                        _make_parse_error(
+                            data, pos, "Invalid literal; expected 'false'."
+                        )
+                    )
+            else:
+                if pos + 5 > n:
+                    return .Err(
+                        _make_parse_error(
+                            data, pos, "Truncated 'false' literal."
+                        )
+                    )
+            nodes.append(
+                Node(
+                    kind=NodeKind.Boolean,
+                    flags=0,
+                    key_flags=k_flags,
+                    key_tag=k_tag,
+                    start=UInt32(pos),
+                    len=5,
+                    key_start=k_start,
+                    key_len=k_len,
+                )
+            )
+            if len(stack) > 0:
+                ref top = stack[len(stack) - 1]
+                if top.is_object:
+                    comptime if eager:
+                        var key_buf = Span(
+                            unsafe_ptr=arena.unsafe_ptr(), length=arena_cap
+                        )
+                        key_index.index_child(
+                            top.node_idx,
+                            pending_key,
+                            node_idx,
+                            nodes,
+                            key_buf,
+                            esc_scratch,
+                        )
+                    else:
+                        key_index.index_child(
+                            top.node_idx,
+                            pending_key,
+                            node_idx,
+                            nodes,
+                            data,
+                            esc_scratch,
+                        )
+                _link_child(nodes, top.node_idx, node_idx, top.contiguous)
+            has_pending_key = False
+
+        elif b == Byte(ord("n")):
+            ti += 1
+            comptime if strict:
+                var end_pos = pos + 4
+                var next_p = (
+                    Int(pos_ptr[unsafe_offset=ti]) if ti < n_toks else n
+                )
+                if not _match_null(ptr, pos, n) or (
+                    end_pos != next_p
+                    and (
+                        end_pos > next_p
+                        or not is_ws(ptr[unsafe_offset=end_pos])
+                    )
+                ):
+                    return .Err(
+                        _make_parse_error(
+                            data, pos, "Invalid literal; expected 'null'."
+                        )
+                    )
+            else:
+                if pos + 4 > n:
+                    return .Err(
+                        _make_parse_error(
+                            data, pos, "Truncated 'null' literal."
+                        )
+                    )
+            nodes.append(
+                Node(
+                    kind=NodeKind.Null,
+                    flags=0,
+                    key_flags=k_flags,
+                    key_tag=k_tag,
+                    start=UInt32(pos),
+                    len=4,
+                    key_start=k_start,
+                    key_len=k_len,
+                )
+            )
+            if len(stack) > 0:
+                ref top = stack[len(stack) - 1]
+                if top.is_object:
+                    comptime if eager:
+                        var key_buf = Span(
+                            unsafe_ptr=arena.unsafe_ptr(), length=arena_cap
+                        )
+                        key_index.index_child(
+                            top.node_idx,
+                            pending_key,
+                            node_idx,
+                            nodes,
+                            key_buf,
+                            esc_scratch,
+                        )
+                    else:
+                        key_index.index_child(
+                            top.node_idx,
+                            pending_key,
+                            node_idx,
+                            nodes,
+                            data,
+                            esc_scratch,
+                        )
+                _link_child(nodes, top.node_idx, node_idx, top.contiguous)
+            has_pending_key = False
+
+        elif b == Byte(ord("-")) or (b - Byte(ord("0"))) <= 9:
+            ti += 1
+            var next_p = Int(pos_ptr[unsafe_offset=ti]) if ti < n_toks else n
+            comptime if eager:
+                var num_kind = NodeKind.Integer
+                var num_flags: UInt8 = 0
+                var num_bits: UInt64 = 0
+                var err_pos = 0
+                var end_pos = _parse_eager_number(
+                    ptr, pos, n, num_kind, num_flags, num_bits, err_pos
+                )
+                if end_pos < 0 or (
+                    end_pos != next_p
+                    and (
+                        end_pos > next_p
+                        or not is_ws(ptr[unsafe_offset=end_pos])
+                    )
+                ):
+                    return .Err(
+                        _make_parse_error(
+                            data,
+                            err_pos if end_pos < 0 else end_pos,
+                            "Malformed JSON number.",
+                        )
+                    )
+                nodes.append(
+                    Node(
+                        kind=num_kind,
+                        flags=num_flags,
+                        key_flags=k_flags,
+                        key_tag=k_tag,
+                        start=UInt32(num_bits & 0xFFFFFFFF),
+                        len=UInt32(num_bits >> 32),
+                        key_start=k_start,
+                        key_len=k_len,
+                    )
+                )
+                if len(stack) > 0:
+                    ref top = stack[len(stack) - 1]
+                    if top.is_object:
+                        var key_buf = Span(
+                            unsafe_ptr=arena.unsafe_ptr(), length=arena_cap
+                        )
+                        key_index.index_child(
+                            top.node_idx,
+                            pending_key,
+                            node_idx,
+                            nodes,
+                            key_buf,
+                            esc_scratch,
+                        )
+                    _link_child(nodes, top.node_idx, node_idx, top.contiguous)
+                has_pending_key = False
+            else:
+                var is_float = False
+                var err_pos = 0
+                var end_pos = scan_number[strict](
+                    ptr, pos, n, is_float, err_pos
+                )
+                if end_pos < 0:
+                    return .Err(
+                        _make_parse_error(
+                            data, err_pos, "Malformed JSON number."
+                        )
+                    )
+                comptime if strict:
+                    if end_pos != next_p and (
+                        end_pos > next_p
+                        or not is_ws(ptr[unsafe_offset=end_pos])
+                    ):
+                        return .Err(
+                            _make_parse_error(
+                                data, end_pos, "Malformed JSON number."
+                            )
+                        )
+                nodes.append(
+                    Node(
+                        kind=NodeKind.Float if is_float else NodeKind.Integer,
+                        flags=0,
+                        key_flags=k_flags,
+                        key_tag=k_tag,
+                        start=UInt32(pos),
+                        len=UInt32(end_pos - pos),
+                        key_start=k_start,
+                        key_len=k_len,
+                    )
+                )
+                if len(stack) > 0:
+                    ref top = stack[len(stack) - 1]
+                    if top.is_object:
+                        key_index.index_child(
+                            top.node_idx,
+                            pending_key,
+                            node_idx,
+                            nodes,
+                            data,
+                            esc_scratch,
+                        )
+                    _link_child(nodes, top.node_idx, node_idx, top.contiguous)
+                has_pending_key = False
+
+        else:
+            return .Err(
+                _make_parse_error(
+                    data, pos, "Unexpected character in JSON value."
+                )
+            )
+
+        if opened_container:
+            continue
+
+        # Value complete: close finished containers or advance to next sibling.
+        while len(stack) > 0:
+            if ti >= n_toks:
+                return .Err(
+                    _make_parse_error(
+                        data,
+                        n,
+                        "Unexpected end of input; unclosed container.",
+                    )
+                )
+            var sep_pos = Int(pos_ptr[unsafe_offset=ti])
+            var sep = ptr[unsafe_offset=sep_pos]
+            var top_is_obj = stack[len(stack) - 1].is_object
+            if top_is_obj:
+                if sep == Byte(ord(",")):
+                    ti += 1
+                    if ti >= n_toks:
+                        return .Err(
+                            _make_parse_error(
+                                data, n, "Expected object key string after ','."
+                            )
+                        )
+                    var key_pos = Int(pos_ptr[unsafe_offset=ti])
+                    if ptr[unsafe_offset=key_pos] != Byte(ord('"')):
+                        return .Err(
+                            _make_parse_error(
+                                data,
+                                key_pos,
+                                "Expected object key string after ','.",
+                            )
+                        )
+                    if ti + 1 >= n_toks:
+                        return .Err(
+                            _make_parse_error(
+                                data,
+                                key_pos,
+                                "Unterminated or invalid object key string.",
+                            )
+                        )
+                    var close_q = Int(pos_ptr[unsafe_offset=ti + 1])
+                    if ptr[unsafe_offset=close_q] != Byte(ord('"')):
+                        return .Err(
+                            _make_parse_error(
+                                data,
+                                close_q,
+                                "Unterminated or invalid object key string.",
+                            )
+                        )
+                    var ks = key_pos + 1
+                    var kl = close_q - ks
+                    var has_esc = _string_has_escape_indexed(
+                        UInt32(key_pos),
+                        UInt32(close_q),
+                        bs_ptr,
+                        bs_len,
+                        bs_cursor,
+                    )
+                    comptime if strict:
+                        if has_esc:
+                            var err_pos = 0
+                            if not _validate_string_escapes(
+                                ptr, ks, close_q, err_pos
+                            ):
+                                return .Err(
+                                    _make_parse_error(
+                                        data,
+                                        err_pos,
+                                        "Invalid escape in object key string.",
+                                    )
+                                )
+                    comptime if eager:
+                        var a_start, a_len, a_first = _stage_eager_bytes(
+                            ptr, ks, kl, has_esc, arena.unsafe_ptr(), arena_pos
+                        )
+                        pending_key = KeySeg(a_start, a_len, a_first, False)
+                    else:
+                        var kfirst = ptr[unsafe_offset=ks] if kl > 0 else Byte(
+                            0
+                        )
+                        pending_key = KeySeg(
+                            UInt32(ks), UInt32(kl), kfirst, has_esc
+                        )
+                    has_pending_key = True
+                    ti += 2
+                    if ti >= n_toks or ptr[
+                        unsafe_offset=Int(pos_ptr[unsafe_offset=ti])
+                    ] != Byte(ord(":")):
+                        var ep = (
+                            Int(pos_ptr[unsafe_offset=ti]) if ti < n_toks else n
+                        )
+                        return .Err(
+                            _make_parse_error(
+                                data, ep, "Expected ':' after object key."
+                            )
+                        )
+                    ti += 1
+                    if ti >= n_toks:
+                        return .Err(
+                            _make_parse_error(
+                                data, n, "Unexpected end of input after ':'."
+                            )
+                        )
+                    break
+                elif sep == Byte(ord("}")):
+                    _ = stack.pop()
+                    ti += 1
+                else:
+                    return .Err(
+                        _make_parse_error(
+                            data, sep_pos, "Expected ',' or '}' in JSON object."
+                        )
+                    )
+            else:
+                if sep == Byte(ord(",")):
+                    ti += 1
+                    if ti >= n_toks:
+                        return .Err(
+                            _make_parse_error(
+                                data,
+                                n,
+                                "Unexpected end of input after ',' in array.",
+                            )
+                        )
+                    break
+                elif sep == Byte(ord("]")):
+                    var frame = stack.pop()
+                    _finalize_array_slots(
+                        nodes, array_slots, frame.node_idx, frame.contiguous
+                    )
+                    ti += 1
+                else:
+                    return .Err(
+                        _make_parse_error(
+                            data, sep_pos, "Expected ',' or ']' in JSON array."
+                        )
+                    )
+
+        if len(stack) == 0:
+            break
+
+    comptime if strict:
+        if ti != n_toks:
+            return .Err(
+                _make_parse_error(
+                    data,
+                    Int(pos_ptr[unsafe_offset=ti]),
+                    "Unexpected trailing content in JSON.",
+                )
+            )
+
+    comptime if eager:
+        arena.resize(unsafe_uninit_length=arena_pos)
+
+    return .Ok(_ParsedTape(nodes^, key_index^, arena^, array_slots^, 0))
+
+
 def parse_tape[
     strict: Bool, eager: Bool = False
 ](data: Span[Byte, _]) -> Result[_ParsedTape]:
@@ -315,7 +1210,11 @@ def parse_tape[
 
     When `eager=True`, strings and keys are copied/unescaped directly into an
     owned byte arena and numbers are decoded inline in a single pass.
+    Uses 64-byte SIMD Stage-1 indexing for runtime inputs >= 128 bytes.
     """
+    if not __is_run_in_comptime_interpreter and len(data) >= 128:
+        return _parse_tape_indexed[strict, eager](data)
+
     comptime if strict:
         if not is_valid_utf8_fast(data):
             return .Err(Error("JSON parse error: input is not valid UTF-8."))

@@ -1,0 +1,821 @@
+"""On-Demand Stage-1 JSON cursor and RFC 6901 JSON Pointer fast-skip API.
+
+Builds only the 64-byte SIMD Stage-1 structural index (`build_stage1_index`)
+with zero flat-tape `Node` allocation and zero `KeyIndex` hashing. Unused
+subtrees are skipped in O(tokens) via bracket depth counting without inspecting
+skipped strings, numbers, or whitespace.
+
+Credits:
+- On-Demand Stage-1 streaming cursor & fast-skip design inspired by
+  John Keiser & Daniel Lemire (2024), "On-Demand JSON: A Better Way to Parse
+  Documents?" (Software: Practice and Experience, arXiv:2312.17149,
+  https://github.com/simdjson/simdjson, Apache-2.0).
+- RFC 6901 JSON Pointer syntax & `~0`/`~1` unescaping per IETF RFC 6901.
+"""
+
+from std.collections import List, Span
+from std.memory import ImmPointer, Pointer
+
+from ..mode import Mode
+from ..result import Result
+from .decode import decode_int64, decode_string, decode_uint64
+from .fast_float import parse_float64_at
+from .key_index import _bytes_equal
+from .lexer import is_valid_utf8_fast, is_ws, scan_number
+from .node import NodeFlags
+from .reader import (
+    _match_false,
+    _match_null,
+    _match_true,
+    _string_has_escape_indexed,
+    _validate_string_escapes,
+)
+from .stage1 import build_stage1_index
+
+
+@inline(.always)
+def _unescape_pointer_segment(seg: StringSpan) raises -> String:
+    """Decode RFC 6901 JSON Pointer escapes (`~1` -> `/`, `~0` -> `~`)."""
+    var raw = seg.as_bytes()
+    var n = len(raw)
+    var ptr = raw.unsafe_ptr()
+    var buf = List[Byte](capacity=n)
+    var i = 0
+    while i < n:
+        var b = ptr[unsafe_offset=i]
+        if b == Byte(ord("~")):
+            if i + 1 >= n:
+                raise Error(
+                    "Invalid RFC 6901 JSON Pointer: trailing '~' escape."
+                )
+            var nxt = ptr[unsafe_offset=i + 1]
+            if nxt == Byte(ord("1")):
+                buf.append(Byte(ord("/")))
+            elif nxt == Byte(ord("0")):
+                buf.append(Byte(ord("~")))
+            else:
+                raise Error(
+                    "Invalid RFC 6901 JSON Pointer: expected '~0' or '~1'."
+                )
+            i += 2
+        else:
+            buf.append(b)
+            i += 1
+    return String(unsafe_from_utf8=Span(buf))
+
+
+@inline(.always)
+def _segment_has_tilde(seg: StringSpan) -> Bool:
+    var raw = seg.as_bytes()
+    var ptr = raw.unsafe_ptr()
+    for i in range(len(raw)):
+        if ptr[unsafe_offset=i] == Byte(ord("~")):
+            return True
+    return False
+
+
+@inline(.always)
+def _parse_pointer_index(seg: StringSpan) -> Int:
+    """Parse an RFC 6901 array index (non-negative decimal, no leading zeros).
+    """
+    var raw = seg.as_bytes()
+    var n = len(raw)
+    if n == 0:
+        return -1
+    var ptr = raw.unsafe_ptr()
+    var b0 = ptr[unsafe_offset=0]
+    if b0 == Byte(ord("0")):
+        return 0 if n == 1 else -1
+    var acc = 0
+    for i in range(n):
+        var d = Int(ptr[unsafe_offset=i]) - ord("0")
+        if d < 0 or d > 9:
+            return -1
+        if acc > (Int.max - d) // 10:
+            return -1
+        acc = acc * 10 + d
+    return acc
+
+
+struct JsonCursor[origin: ImmOrigin, mode: Mode = Mode.Strict](Movable):
+    """On-Demand cursor over a Stage-1 structural index.
+
+    Provides zero-tape O(depth) subtree skipping, streaming object/array
+    traversal, RFC 6901 JSON Pointer navigation (`at_pointer`), and typed
+    scalar readers with zero-copy `StringSpan` extraction.
+    """
+
+    var _data: Span[Byte, Self.origin]
+    var _positions: List[UInt32]
+    var _backslashes: List[UInt32]
+    var _ti: Int
+    var _bs_cursor: Int
+
+    def __init__(
+        out self,
+        data: Span[Byte, Self.origin],
+        var positions: List[UInt32],
+        var backslashes: List[UInt32],
+        ti: Int = 0,
+    ):
+        self._data = data
+        self._positions = positions^
+        self._backslashes = backslashes^
+        self._ti = ti
+        self._bs_cursor = 0
+
+    @inline(.always)
+    def save(self) -> Int:
+        """Save the current cursor token position for later `restore()`."""
+        return self._ti
+
+    @inline(.always)
+    def restore(mut self, mark: Int):
+        """Restore the cursor to a previously saved token position."""
+        if mark < self._ti:
+            self._bs_cursor = 0
+        self._ti = mark
+
+    @inline(.always)
+    def at_end(self) -> Bool:
+        """Return `True` if the cursor has consumed all structural tokens."""
+        return self._ti >= len(self._positions)
+
+    @inline(.always)
+    def _tok_pos(self, idx: Int) -> Int:
+        return Int(self._positions.unsafe_ptr()[unsafe_offset=idx])
+
+    @inline(.always)
+    def peek_byte(self) raises -> Byte:
+        """Return the first byte of the current JSON value."""
+        if self._ti >= len(self._positions):
+            raise Error("Unexpected end of JSON input in cursor.")
+        return self._data.unsafe_ptr()[unsafe_offset=self._tok_pos(self._ti)]
+
+    @inline(.always)
+    def is_object(self) -> Bool:
+        if self._ti >= len(self._positions):
+            return False
+        return self._data.unsafe_ptr()[
+            unsafe_offset=self._tok_pos(self._ti)
+        ] == Byte(ord("{"))
+
+    @inline(.always)
+    def is_array(self) -> Bool:
+        if self._ti >= len(self._positions):
+            return False
+        return self._data.unsafe_ptr()[
+            unsafe_offset=self._tok_pos(self._ti)
+        ] == Byte(ord("["))
+
+    @inline(.always)
+    def is_string(self) -> Bool:
+        if self._ti >= len(self._positions):
+            return False
+        return self._data.unsafe_ptr()[
+            unsafe_offset=self._tok_pos(self._ti)
+        ] == Byte(ord('"'))
+
+    @inline(.always)
+    def is_bool(self) -> Bool:
+        if self._ti >= len(self._positions):
+            return False
+        var b = self._data.unsafe_ptr()[unsafe_offset=self._tok_pos(self._ti)]
+        return b == Byte(ord("t")) or b == Byte(ord("f"))
+
+    @inline(.always)
+    def is_null(self) -> Bool:
+        if self._ti >= len(self._positions):
+            return False
+        return self._data.unsafe_ptr()[
+            unsafe_offset=self._tok_pos(self._ti)
+        ] == Byte(ord("n"))
+
+    @inline(.always)
+    def is_number(self) -> Bool:
+        if self._ti >= len(self._positions):
+            return False
+        var b = self._data.unsafe_ptr()[unsafe_offset=self._tok_pos(self._ti)]
+        return b == Byte(ord("-")) or (b - Byte(ord("0"))) <= 9
+
+    @inline(.always)
+    def _has_escape(mut self, open_q: Int, close_q: Int) -> Bool:
+        var bs_len = len(self._backslashes)
+        if bs_len == 0:
+            return False
+        return _string_has_escape_indexed(
+            UInt32(open_q),
+            UInt32(close_q),
+            self._backslashes.unsafe_ptr(),
+            bs_len,
+            self._bs_cursor,
+        )
+
+    @inline(.always)
+    def skip_value(mut self) raises:
+        """Skip the current JSON value in O(structural tokens), touching no skipped payloads.
+        """
+        var n_toks = len(self._positions)
+        if self._ti >= n_toks:
+            raise Error("Unexpected end of JSON input while skipping value.")
+        var ptr = self._data.unsafe_ptr()
+        var pos_ptr = self._positions.unsafe_ptr()
+        var b = ptr[unsafe_offset=Int(pos_ptr[unsafe_offset=self._ti])]
+        if b == Byte(ord('"')):
+            if self._ti + 1 >= n_toks:
+                raise Error("Unterminated JSON string.")
+            self._ti += 2
+            return
+        if b == Byte(ord("{")) or b == Byte(ord("[")):
+            var depth = 1
+            var ti = self._ti + 1
+            while ti < n_toks and depth > 0:
+                var c = ptr[unsafe_offset=Int(pos_ptr[unsafe_offset=ti])]
+                if c == Byte(ord('"')):
+                    ti += 2
+                    continue
+                if c == Byte(ord("{")) or c == Byte(ord("[")):
+                    depth += 1
+                elif c == Byte(ord("}")) or c == Byte(ord("]")):
+                    depth -= 1
+                ti += 1
+            if depth != 0:
+                raise Error("Unclosed JSON container while skipping value.")
+            self._ti = ti
+            return
+        # Scalar literal or number occupies a single structural token.
+        self._ti += 1
+
+    @inline(.always)
+    def skip_rest_of_object(mut self) raises:
+        """Skip any remaining fields of the current open object and consume its closing `}`.
+        """
+        var n_toks = len(self._positions)
+        var ptr = self._data.unsafe_ptr()
+        var pos_ptr = self._positions.unsafe_ptr()
+        var depth = 1
+        var ti = self._ti
+        while ti < n_toks and depth > 0:
+            var c = ptr[unsafe_offset=Int(pos_ptr[unsafe_offset=ti])]
+            if c == Byte(ord('"')):
+                ti += 2
+                continue
+            if c == Byte(ord("{")) or c == Byte(ord("[")):
+                depth += 1
+            elif c == Byte(ord("}")) or c == Byte(ord("]")):
+                depth -= 1
+            ti += 1
+        if depth != 0:
+            raise Error("Unclosed JSON object.")
+        self._ti = ti
+
+    @inline(.always)
+    def skip_rest_of_array(mut self) raises:
+        """Skip any remaining elements of the current open array and consume its closing `]`.
+        """
+        self.skip_rest_of_object()
+
+    @inline(.always)
+    def enter_object(mut self) raises -> Bool:
+        """Consume `{`. Returns `False` (consuming `}`) if empty, else `True` at first key.
+        """
+        var n_toks = len(self._positions)
+        if self._ti >= n_toks:
+            raise Error("Expected '{' to enter JSON object.")
+        var ptr = self._data.unsafe_ptr()
+        var pos_ptr = self._positions.unsafe_ptr()
+        if ptr[unsafe_offset=Int(pos_ptr[unsafe_offset=self._ti])] != Byte(
+            ord("{")
+        ):
+            raise Error("Expected '{' to enter JSON object.")
+        self._ti += 1
+        if self._ti >= n_toks:
+            raise Error("Unexpected end of JSON object.")
+        if ptr[unsafe_offset=Int(pos_ptr[unsafe_offset=self._ti])] == Byte(
+            ord("}")
+        ):
+            self._ti += 1
+            return False
+        return True
+
+    @inline(.always)
+    def next_object_field(mut self) raises -> Bool:
+        """Consume `,` (return `True` at next key) or `}` (return `False`)."""
+        var n_toks = len(self._positions)
+        if self._ti >= n_toks:
+            raise Error("Unexpected end of JSON object; expected ',' or '}'.")
+        var ptr = self._data.unsafe_ptr()
+        var pos_ptr = self._positions.unsafe_ptr()
+        var sep = ptr[unsafe_offset=Int(pos_ptr[unsafe_offset=self._ti])]
+        if sep == Byte(ord(",")):
+            self._ti += 1
+            return True
+        if sep == Byte(ord("}")):
+            self._ti += 1
+            return False
+        raise Error("Expected ',' or '}' in JSON object.")
+
+    @inline(.always)
+    def enter_array(mut self) raises -> Bool:
+        """Consume `[`. Returns `False` (consuming `]`) if empty, else `True` at element 0.
+        """
+        var n_toks = len(self._positions)
+        if self._ti >= n_toks:
+            raise Error("Expected '[' to enter JSON array.")
+        var ptr = self._data.unsafe_ptr()
+        var pos_ptr = self._positions.unsafe_ptr()
+        if ptr[unsafe_offset=Int(pos_ptr[unsafe_offset=self._ti])] != Byte(
+            ord("[")
+        ):
+            raise Error("Expected '[' to enter JSON array.")
+        self._ti += 1
+        if self._ti >= n_toks:
+            raise Error("Unexpected end of JSON array.")
+        if ptr[unsafe_offset=Int(pos_ptr[unsafe_offset=self._ti])] == Byte(
+            ord("]")
+        ):
+            self._ti += 1
+            return False
+        return True
+
+    @inline(.always)
+    def next_array_element(mut self) raises -> Bool:
+        """Consume `,` (return `True` at next element) or `]` (return `False`).
+        """
+        var n_toks = len(self._positions)
+        if self._ti >= n_toks:
+            raise Error("Unexpected end of JSON array; expected ',' or ']'.")
+        var ptr = self._data.unsafe_ptr()
+        var pos_ptr = self._positions.unsafe_ptr()
+        var sep = ptr[unsafe_offset=Int(pos_ptr[unsafe_offset=self._ti])]
+        if sep == Byte(ord(",")):
+            self._ti += 1
+            return True
+        if sep == Byte(ord("]")):
+            self._ti += 1
+            return False
+        raise Error("Expected ',' or ']' in JSON array.")
+
+    @inline(.always)
+    def _read_raw_key_and_colon(mut self) raises -> Tuple[Int, Int, Bool]:
+        """Consume `"key"` and `:`, returning `(content_start, content_len, has_escape)`.
+        """
+        var n_toks = len(self._positions)
+        if self._ti + 2 >= n_toks:
+            raise Error("Expected JSON object key and ':'.")
+        var ptr = self._data.unsafe_ptr()
+        var pos_ptr = self._positions.unsafe_ptr()
+        var open_q = Int(pos_ptr[unsafe_offset=self._ti])
+        var close_q = Int(pos_ptr[unsafe_offset=self._ti + 1])
+        if ptr[unsafe_offset=open_q] != Byte(ord('"')) or ptr[
+            unsafe_offset=close_q
+        ] != Byte(ord('"')):
+            raise Error("Expected quoted string key in JSON object.")
+        var colon_p = Int(pos_ptr[unsafe_offset=self._ti + 2])
+        if ptr[unsafe_offset=colon_p] != Byte(ord(":")):
+            raise Error("Expected ':' after JSON object key.")
+        var has_esc = self._has_escape(open_q, close_q)
+        comptime if Self.mode != Mode.Trusted:
+            if has_esc:
+                var err_pos = 0
+                if not _validate_string_escapes(
+                    ptr, open_q + 1, close_q, err_pos
+                ):
+                    raise Error("Invalid escape sequence in JSON object key.")
+        self._ti += 3
+        return (open_q + 1, close_q - (open_q + 1), has_esc)
+
+    @inline(.always)
+    def read_key_span(mut self) raises -> StringSpan[Self.origin]:
+        """Consume an unescaped object key + `:` and return a zero-copy `StringSpan`.
+
+        Raises if the key contains JSON escape sequences.
+        """
+        var ks, kl, has_esc = self._read_raw_key_and_colon()
+        if has_esc:
+            raise Error(
+                "Cannot borrow zero-copy StringSpan from escaped JSON key."
+            )
+        return StringSpan(unsafe_from_utf8=self._data[ks : ks + kl])
+
+    @inline(.always)
+    def read_key(mut self) raises -> String:
+        """Consume an object key + `:` and return its decoded `String`."""
+        var ks, kl, has_esc = self._read_raw_key_and_colon()
+        if not has_esc:
+            return String(StringSpan(unsafe_from_utf8=self._data[ks : ks + kl]))
+        return decode_string(
+            self._data[ks : ks + kl], NodeFlags.HAS_ESCAPE
+        ).take()
+
+    def find_field(mut self, key: StringSpan) raises -> Bool:
+        """Search the current JSON object for `key`, fast-skipping non-matching values.
+
+        If found, leaves the cursor directly on the field's value and returns `True`.
+        Callers that want to resume enclosing containers after reading the value can
+        call `skip_rest_of_object()`. If not found, consumes the closing `}` and
+        returns `False`.
+        """
+        if not self.enter_object():
+            return False
+        var key_bytes = key.as_bytes()
+        var klen = len(key_bytes)
+        var kptr = key_bytes.unsafe_ptr()
+        var ptr = self._data.unsafe_ptr()
+
+        while True:
+            var ks, kl, has_esc = self._read_raw_key_and_colon()
+            var hit = False
+            if not has_esc:
+                if kl == klen and _bytes_equal(
+                    ptr.unsafe_offset(ks), kptr, klen
+                ):
+                    hit = True
+            else:
+                var decoded = decode_string(
+                    self._data[ks : ks + kl], NodeFlags.HAS_ESCAPE
+                ).take()
+                if decoded.as_bytes() == key_bytes:
+                    hit = True
+            if hit:
+                return True
+            self.skip_value()
+            if not self.next_object_field():
+                return False
+
+    def at_index(mut self, index: Int) raises -> Bool:
+        """Position the cursor on element `index` of the current JSON array.
+
+        Fast-skips elements `0..index-1`. Returns `False` (consuming `]`) if out of bounds.
+        """
+        if index < 0:
+            return False
+        if not self.enter_array():
+            return False
+        var i = 0
+        while i < index:
+            self.skip_value()
+            if not self.next_array_element():
+                return False
+            i += 1
+        return True
+
+    def at_pointer(mut self, pointer: StringSpan) raises -> Bool:
+        """Navigate directly to an RFC 6901 JSON Pointer (e.g. `"/statuses/0/user/screen_name"`).
+
+        Skips every non-matching branch in O(tokens) without building a tape.
+        Returns `True` with the cursor positioned on the target value, or `False` if
+        any path segment is missing.
+        """
+        var raw = pointer.as_bytes()
+        var n = len(raw)
+        if n == 0:
+            return True
+        var pptr = raw.unsafe_ptr()
+        if pptr[unsafe_offset=0] != Byte(ord("/")):
+            raise Error(
+                "Invalid RFC 6901 JSON Pointer: non-empty pointer must start"
+                " with '/'."
+            )
+
+        var pos = 1
+        while True:
+            var seg_start = pos
+            while pos < n and pptr[unsafe_offset=pos] != Byte(ord("/")):
+                pos += 1
+            var seg = StringSpan(unsafe_from_utf8=raw[seg_start:pos])
+
+            if self.is_object():
+                if _segment_has_tilde(seg):
+                    var decoded = _unescape_pointer_segment(seg)
+                    if not self.find_field(decoded):
+                        return False
+                else:
+                    if not self.find_field(seg):
+                        return False
+            elif self.is_array():
+                var idx = _parse_pointer_index(seg)
+                if idx < 0 or not self.at_index(idx):
+                    return False
+            else:
+                return False
+
+            if pos >= n:
+                return True
+            pos += 1  # consume '/'
+
+    @inline(.always)
+    def read_string_span(mut self) raises -> StringSpan[Self.origin]:
+        """Read an unescaped JSON string as a zero-copy `StringSpan` and advance cursor.
+        """
+        var n_toks = len(self._positions)
+        if self._ti + 1 >= n_toks:
+            raise Error("Expected JSON string.")
+        var ptr = self._data.unsafe_ptr()
+        var pos_ptr = self._positions.unsafe_ptr()
+        var open_q = Int(pos_ptr[unsafe_offset=self._ti])
+        var close_q = Int(pos_ptr[unsafe_offset=self._ti + 1])
+        if ptr[unsafe_offset=open_q] != Byte(ord('"')) or ptr[
+            unsafe_offset=close_q
+        ] != Byte(ord('"')):
+            raise Error("Expected JSON string.")
+        if self._has_escape(open_q, close_q):
+            raise Error(
+                "Cannot borrow zero-copy StringSpan from escaped JSON string."
+            )
+        self._ti += 2
+        return StringSpan(unsafe_from_utf8=self._data[open_q + 1 : close_q])
+
+    @inline(.always)
+    def read_string(mut self) raises -> String:
+        """Read a JSON string (decoding escapes if present) and advance cursor.
+        """
+        var n_toks = len(self._positions)
+        if self._ti + 1 >= n_toks:
+            raise Error("Expected JSON string.")
+        var ptr = self._data.unsafe_ptr()
+        var pos_ptr = self._positions.unsafe_ptr()
+        var open_q = Int(pos_ptr[unsafe_offset=self._ti])
+        var close_q = Int(pos_ptr[unsafe_offset=self._ti + 1])
+        if ptr[unsafe_offset=open_q] != Byte(ord('"')) or ptr[
+            unsafe_offset=close_q
+        ] != Byte(ord('"')):
+            raise Error("Expected JSON string.")
+        var has_esc = self._has_escape(open_q, close_q)
+        comptime if Self.mode != Mode.Trusted:
+            if has_esc:
+                var err_pos = 0
+                if not _validate_string_escapes(
+                    ptr, open_q + 1, close_q, err_pos
+                ):
+                    raise Error("Invalid escape sequence in JSON string.")
+        self._ti += 2
+        if not has_esc:
+            return String(
+                StringSpan(unsafe_from_utf8=self._data[open_q + 1 : close_q])
+            )
+        return decode_string(
+            self._data[open_q + 1 : close_q], NodeFlags.HAS_ESCAPE
+        ).take()
+
+    @inline(.always)
+    def read_bool(mut self) raises -> Bool:
+        """Read a JSON boolean (`true` / `false`) and advance cursor."""
+        var n_toks = len(self._positions)
+        if self._ti >= n_toks:
+            raise Error("Expected JSON boolean.")
+        var ptr = self._data.unsafe_ptr()
+        var n = len(self._data)
+        var pos_ptr = self._positions.unsafe_ptr()
+        var pos = Int(pos_ptr[unsafe_offset=self._ti])
+        var b = ptr[unsafe_offset=pos]
+        self._ti += 1
+        var next_p = (
+            Int(pos_ptr[unsafe_offset=self._ti]) if self._ti < n_toks else n
+        )
+        if b == Byte(ord("t")):
+            comptime if Self.mode != Mode.Trusted:
+                if not _match_true(ptr, pos, n) or (
+                    pos + 4 != next_p
+                    and (
+                        pos + 4 > next_p
+                        or not is_ws(ptr[unsafe_offset=pos + 4])
+                    )
+                ):
+                    raise Error("Invalid JSON boolean literal.")
+            return True
+        if b == Byte(ord("f")):
+            comptime if Self.mode != Mode.Trusted:
+                if not _match_false(ptr, pos, n) or (
+                    pos + 5 != next_p
+                    and (
+                        pos + 5 > next_p
+                        or not is_ws(ptr[unsafe_offset=pos + 5])
+                    )
+                ):
+                    raise Error("Invalid JSON boolean literal.")
+            return False
+        raise Error("Expected JSON boolean.")
+
+    @inline(.always)
+    def read_null(mut self) raises:
+        """Consume a JSON `null` literal and advance cursor."""
+        var n_toks = len(self._positions)
+        if self._ti >= n_toks:
+            raise Error("Expected JSON null.")
+        var ptr = self._data.unsafe_ptr()
+        var n = len(self._data)
+        var pos_ptr = self._positions.unsafe_ptr()
+        var pos = Int(pos_ptr[unsafe_offset=self._ti])
+        if ptr[unsafe_offset=pos] != Byte(ord("n")):
+            raise Error("Expected JSON null.")
+        self._ti += 1
+        comptime if Self.mode != Mode.Trusted:
+            var next_p = (
+                Int(pos_ptr[unsafe_offset=self._ti]) if self._ti < n_toks else n
+            )
+            if not _match_null(ptr, pos, n) or (
+                pos + 4 != next_p
+                and (pos + 4 > next_p or not is_ws(ptr[unsafe_offset=pos + 4]))
+            ):
+                raise Error("Invalid JSON null literal.")
+
+    @inline(.always)
+    def read_int64(mut self) raises -> Int64:
+        """Read a JSON signed 64-bit integer and advance cursor."""
+        var n_toks = len(self._positions)
+        if self._ti >= n_toks:
+            raise Error("Expected JSON integer.")
+        var ptr = self._data.unsafe_ptr()
+        var n = len(self._data)
+        var pos_ptr = self._positions.unsafe_ptr()
+        var pos = Int(pos_ptr[unsafe_offset=self._ti])
+        self._ti += 1
+        var next_p = (
+            Int(pos_ptr[unsafe_offset=self._ti]) if self._ti < n_toks else n
+        )
+        var is_float = False
+        var err_pos = 0
+        var end_pos = scan_number[Self.mode != Mode.Trusted](
+            ptr, pos, n, is_float, err_pos
+        )
+        if end_pos < 0 or is_float:
+            raise Error("Expected JSON integer.")
+        comptime if Self.mode != Mode.Trusted:
+            if end_pos != next_p and (
+                end_pos > next_p or not is_ws(ptr[unsafe_offset=end_pos])
+            ):
+                raise Error("Malformed JSON integer.")
+        return decode_int64(self._data[pos:end_pos]).take()
+
+    @inline(.always)
+    def read_uint64(mut self) raises -> UInt64:
+        """Read a JSON unsigned 64-bit integer and advance cursor."""
+        var n_toks = len(self._positions)
+        if self._ti >= n_toks:
+            raise Error("Expected JSON unsigned integer.")
+        var ptr = self._data.unsafe_ptr()
+        var n = len(self._data)
+        var pos_ptr = self._positions.unsafe_ptr()
+        var pos = Int(pos_ptr[unsafe_offset=self._ti])
+        self._ti += 1
+        var next_p = (
+            Int(pos_ptr[unsafe_offset=self._ti]) if self._ti < n_toks else n
+        )
+        var is_float = False
+        var err_pos = 0
+        var end_pos = scan_number[Self.mode != Mode.Trusted](
+            ptr, pos, n, is_float, err_pos
+        )
+        if end_pos < 0 or is_float:
+            raise Error("Expected JSON unsigned integer.")
+        comptime if Self.mode != Mode.Trusted:
+            if end_pos != next_p and (
+                end_pos > next_p or not is_ws(ptr[unsafe_offset=end_pos])
+            ):
+                raise Error("Malformed JSON unsigned integer.")
+        return decode_uint64(self._data[pos:end_pos]).take()
+
+    @inline(.always)
+    def read_float64(mut self) raises -> Float64:
+        """Read a JSON floating-point number (Eisel-Lemire fast path) and advance cursor.
+        """
+        var n_toks = len(self._positions)
+        if self._ti >= n_toks:
+            raise Error("Expected JSON number.")
+        var ptr = self._data.unsafe_ptr()
+        var n = len(self._data)
+        var pos_ptr = self._positions.unsafe_ptr()
+        var pos = Int(pos_ptr[unsafe_offset=self._ti])
+        self._ti += 1
+        var next_p = (
+            Int(pos_ptr[unsafe_offset=self._ti]) if self._ti < n_toks else n
+        )
+        var val, end_pos, ok = parse_float64_at(ptr, pos, n)
+        if not ok:
+            raise Error("Malformed JSON float.")
+        comptime if Self.mode != Mode.Trusted:
+            if end_pos != next_p and (
+                end_pos > next_p or not is_ws(ptr[unsafe_offset=end_pos])
+            ):
+                raise Error("Malformed JSON float.")
+        return val
+
+    def raw_span(mut self) raises -> Span[Byte, Self.origin]:
+        """Return the raw JSON byte slice of the current value and advance past it.
+        """
+        var n_toks = len(self._positions)
+        if self._ti >= n_toks:
+            raise Error("Unexpected end of JSON input.")
+        var ptr = self._data.unsafe_ptr()
+        var n = len(self._data)
+        var pos_ptr = self._positions.unsafe_ptr()
+        var start_pos = Int(pos_ptr[unsafe_offset=self._ti])
+        var b = ptr[unsafe_offset=start_pos]
+        if b == Byte(ord('"')):
+            if self._ti + 1 >= n_toks:
+                raise Error("Unterminated JSON string.")
+            var end_q = Int(pos_ptr[unsafe_offset=self._ti + 1]) + 1
+            self._ti += 2
+            return self._data[start_pos:end_q]
+        if b == Byte(ord("{")) or b == Byte(ord("[")):
+            self.skip_value()
+            var end_c = self._tok_pos(self._ti - 1) + 1
+            return self._data[start_pos:end_c]
+        self._ti += 1
+        var next_p = (
+            Int(pos_ptr[unsafe_offset=self._ti]) if self._ti < n_toks else n
+        )
+        var end_s = next_p
+        while end_s > start_pos and is_ws(ptr[unsafe_offset=end_s - 1]):
+            end_s -= 1
+        return self._data[start_pos:end_s]
+
+
+def try_open_cursor[
+    mode: Mode = Mode.Strict
+](data: Span[Byte, _]) -> Result[JsonCursor[data.origin, mode]]:
+    """Build a Stage-1 structural index and return an On-Demand `JsonCursor`."""
+    comptime strict = mode != Mode.Trusted
+    var s1 = build_stage1_index[check_ctrl=strict, track_backslashes=True](
+        data.unsafe_ptr(), len(data)
+    )
+    if s1.unclosed_string:
+        return .Err(Error("JSON cursor error: unterminated string."))
+    comptime if strict:
+        if s1.has_string_ctrl:
+            return .Err(
+                Error("JSON cursor error: unescaped control character.")
+            )
+        if s1.has_non_ascii and not is_valid_utf8_fast(data):
+            return .Err(Error("JSON cursor error: input is not valid UTF-8."))
+    if len(s1.positions) == 0:
+        return .Err(Error("JSON cursor error: empty input."))
+    var positions, backslashes = s1^.into_parts()
+    return .Ok(JsonCursor[data.origin, mode](data, positions^, backslashes^, 0))
+
+
+def try_open_cursor[
+    mode: Mode = Mode.Strict
+](src: StringSpan) -> Result[JsonCursor[src.origin, mode]]:
+    """Build a Stage-1 structural index from a `StringSpan` and return a `JsonCursor`.
+    """
+    return try_open_cursor[mode](src.as_bytes())
+
+
+@inline(.always)
+def open_cursor[
+    mode: Mode = Mode.Strict
+](data: Span[Byte, _]) raises -> JsonCursor[data.origin, mode]:
+    """Open an On-Demand Stage-1 `JsonCursor` over UTF-8 JSON bytes."""
+    return try_open_cursor[mode](data).take()
+
+
+@inline(.always)
+def open_cursor[
+    mode: Mode = Mode.Strict
+](src: StringSpan) raises -> JsonCursor[src.origin, mode]:
+    """Open an On-Demand Stage-1 `JsonCursor` over a JSON `StringSpan`."""
+    return try_open_cursor[mode](src.as_bytes()).take()
+
+
+def query_pointer[
+    mode: Mode = Mode.Strict
+](data: Span[Byte, _], pointer: StringSpan) raises -> JsonCursor[
+    data.origin, mode
+]:
+    """Open a `JsonCursor` and position it directly at the RFC 6901 `pointer`.
+
+    Raises if the JSON is malformed or the pointer path does not exist.
+    """
+    var cur = open_cursor[mode](data)
+    if not cur.at_pointer(pointer):
+        raise Error(String(t"JSON Pointer path not found: '{pointer}'."))
+    return cur^
+
+
+def query_pointer[
+    mode: Mode = Mode.Strict
+](src: StringSpan, pointer: StringSpan) raises -> JsonCursor[src.origin, mode]:
+    """Open a `JsonCursor` over `src` and position it directly at `pointer`."""
+    return query_pointer[mode](src.as_bytes(), pointer)
+
+
+def try_query_pointer[
+    mode: Mode = Mode.Strict
+](data: Span[Byte, _], pointer: StringSpan) -> Result[
+    JsonCursor[data.origin, mode]
+]:
+    """Non-raising `query_pointer` returning `Result[JsonCursor]`."""
+    try:
+        return .Ok(query_pointer[mode](data, pointer))
+    except err:
+        return .Err(err^)
+
+
+def try_query_pointer[
+    mode: Mode = Mode.Strict
+](src: StringSpan, pointer: StringSpan) -> Result[JsonCursor[src.origin, mode]]:
+    """Non-raising `query_pointer` over `StringSpan` returning `Result[JsonCursor]`.
+    """
+    return try_query_pointer[mode](src.as_bytes(), pointer)

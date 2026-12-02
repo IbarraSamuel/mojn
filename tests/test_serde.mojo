@@ -293,5 +293,96 @@ def test_numeric_formatting_and_direct_edge_cases() raises:
         _ = from_json[UInt64]("18446744073709551616")
 
 
+@fieldwise_init
+struct BorrowedRec[origin: ImmOrigin](Copyable, Movable):
+    var id: Int64
+    var name: StringSpan[Self.origin]
+    var tag: StringSpan[Self.origin]
+    var active: Bool
+
+
+@fieldwise_init
+struct OptTailRec(Copyable, Equatable, Movable, Writable):
+    var id: Int64
+    var label: String
+    var note: Optional[String]
+
+    @__annotation(json_attr.default(42))
+    var score: Int64
+
+
+@__annotation(json_attr.deny_unknown_fields)
+@fieldwise_init
+struct StrictPair(Copyable, Equatable, Movable, Writable):
+    var a: Int64
+    var b: String
+
+
+def test_direct_unrolled_fast_path_and_borrowed_string_span() raises:
+    # 1. Zero-copy borrowed StringSpan struct fields via `from_json`
+    var src = (
+        '[{"id":1,"name":"widget-alpha","tag":"core","active":true},'
+        '{"id":2,"name":"widget-beta","tag":"edge","active":false}]'
+    )
+    var sp_src = StringSpan(src)
+    var recs = from_json[List[BorrowedRec[sp_src.origin]]](sp_src)
+    assert_equal(len(recs), 2)
+    assert_equal(recs[0].id, Int64(1))
+    assert_equal(recs[0].name, "widget-alpha")
+    assert_equal(recs[0].tag, "core")
+    assert_equal(recs[0].active, True)
+    assert_equal(recs[1].id, Int64(2))
+    assert_equal(recs[1].name, "widget-beta")
+    assert_equal(recs[1].tag, "edge")
+    assert_equal(recs[1].active, False)
+    # Verify true zero-copy: borrowed StringSpan points directly into `src`!
+    var base_addr = Int(sp_src.unsafe_ptr())
+    var name_addr = Int(recs[0].name.unsafe_ptr())
+    assert_true(
+        name_addr >= base_addr and name_addr < base_addr + sp_src.byte_length()
+    )
+
+    # Escaped string cannot be borrowed as zero-copy StringSpan
+    var esc_src = String(
+        '{"id":1,"name":"line1\\nline2","tag":"x","active":true}'
+    )
+    var esc_sp = StringSpan(esc_src)
+    with assert_raises():
+        _ = from_json[BorrowedRec[esc_sp.origin]](esc_sp)
+
+    # 2. Unrolled fast-path bail-out edge cases
+    # Pretty whitespace + spaces around ':'
+    var ws_rec = from_json[OptTailRec](
+        '{ "id" : 7 , "label" : "ok" , "note" : "hi" , "score" : 99 }'
+    )
+    assert_equal(ws_rec, OptTailRec(7, "ok", Optional[String]("hi"), 99))
+
+    # In-order prefix + missing trailing Optional & default field
+    var short_rec = from_json[OptTailRec]('{"id":5,"label":"partial"}')
+    assert_equal(
+        short_rec, OptTailRec(5, "partial", Optional[String](None), 42)
+    )
+
+    # In-order prefix + out-of-order suffix (bails out mid-struct at fi=2)
+    var mid_ooo = from_json[OptTailRec](
+        '{"id":9,"label":"mix","score":100,"note":"late"}'
+    )
+    assert_equal(mid_ooo, OptTailRec(9, "mix", Optional[String]("late"), 100))
+
+    # In-order all fields + trailing extra unknown field
+    var with_extra = from_json[OptTailRec](
+        '{"id":3,"label":"x","note":null,"score":1,"unknown":[1,{"k":2}]}'
+    )
+    assert_equal(with_extra, OptTailRec(3, "x", Optional[String](None), 1))
+
+    # deny_unknown_fields rejects trailing extra field after full unrolled match
+    with assert_raises():
+        _ = from_json[StrictPair]('{"a":1,"b":"ok","extra":true}')
+
+    # Mid-fast-path type error cleanly destroys already-initialized String fields
+    with assert_raises():
+        _ = from_json[OptTailRec]('{"id":1,"label":"owned_string","note":123}')
+
+
 def main() raises:
     TestSuite.discover_tests[__functions_in_module()]().run()

@@ -3,6 +3,13 @@
 from .mode import Mode
 from .parser import JsonFile, parse_json, parse_json_file, try_parse_json
 from .result import Result
+from .tape.cursor import (
+    JsonCursor,
+    open_cursor,
+    query_pointer,
+    try_open_cursor,
+    try_query_pointer,
+)
 from .types.attr import CaseStyle, json_attr
 from .types.direct import from_json, try_from_json
 from .types.document import JsonDocument

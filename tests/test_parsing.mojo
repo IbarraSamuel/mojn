@@ -8,7 +8,17 @@ from std.testing import (
     assert_true,
 )
 
-from mojson import Kind, KindTag, Mode, parse_json, try_parse_json
+from mojson import (
+    Kind,
+    KindTag,
+    Mode,
+    open_cursor,
+    parse_json,
+    query_pointer,
+    try_open_cursor,
+    try_parse_json,
+    try_query_pointer,
+)
 
 
 def test_primitives_all_modes() raises:
@@ -199,6 +209,176 @@ def test_simd_utf8_and_eisel_lemire_floats() raises:
     assert_equal(fd_e["big"][Kind.Float], 1.7976931348623157e308)
     assert_equal(fd_e["long"][Kind.Float], 0.1234567890123456789)
     assert_equal(fd_e["clinger"][Kind.Float], 129.95)
+
+
+def test_stage1_boundary_and_cursor_pointer() raises:
+    # --- 1. Stage-1 64-byte chunk boundary escape & validation stress tests (>= 128B) ---
+    # Construct payloads where `\"`, `\\"`, and `\\\"` straddle byte 63/64.
+    var pad55 = (  # 55 bytes
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    )
+    # '{"a":"' (6 bytes) + 55 'a's = 61 bytes; next chars sit at indices 61, 62, 63, 64!
+    # Case A: odd escape `\"` at 63..64 (escaped quote stays inside string)
+    var s_odd1 = (
+        '{"a":"' + pad55 + 'aa\\"still_inside","pad":"' + pad55 + pad55 + '"}'
+    )
+    assert_true(s_odd1.byte_length() >= 128)
+    var d_odd1 = parse_json[Mode.Strict](s_odd1)
+    assert_equal(d_odd1["a"][Kind.String], pad55 + 'aa"still_inside')
+    var d_odd1_e = parse_json[Mode.Eager](s_odd1)
+    assert_equal(d_odd1_e["a"].as_str(), pad55 + 'aa"still_inside')
+
+    # Case B: even escape `\\"` at 62..64 (escaped backslash followed by REAL closing quote at 64!)
+    var s_even2 = (
+        '{"a":"' + pad55 + 'a\\\\","b":42,"pad":"' + pad55 + pad55 + '"}'
+    )
+    assert_true(s_even2.byte_length() >= 128)
+    var d_even2 = parse_json[Mode.Strict](s_even2)
+    assert_equal(d_even2["a"][Kind.String], pad55 + "a\\")
+    assert_equal(d_even2["b"][Kind.Integer], 42)
+
+    # Case C: odd 3-backslash escape `\\\"` at 61..64 (escaped backslash + escaped quote at 64)
+    var s_odd3 = (
+        '{"a":"' + pad55 + '\\\\\\"tail","b":99,"pad":"' + pad55 + pad55 + '"}'
+    )
+    assert_true(s_odd3.byte_length() >= 128)
+    var d_odd3 = parse_json[Mode.Strict](s_odd3)
+    assert_equal(d_odd3["a"][Kind.String], pad55 + '\\"tail')
+    assert_equal(d_odd3["b"][Kind.Integer], 99)
+
+    # Unescaped control character inside string past byte 64 rejected in Strict mode
+    var bad_ctrl = '{"a":"' + pad55 + pad55 + "\x01" + pad55 + '"}'
+    with assert_raises():
+        _ = parse_json[Mode.Strict](bad_ctrl)
+
+    # Unclosed string >= 128B rejected
+    var bad_unclosed = '{"a":"' + pad55 + pad55 + pad55
+    with assert_raises():
+        _ = parse_json[Mode.Strict](bad_unclosed)
+
+    # Trailing garbage >= 128B rejected in Strict mode
+    var bad_trailing = '{"a":"' + pad55 + pad55 + pad55 + '"} 123'
+    with assert_raises():
+        _ = parse_json[Mode.Strict](bad_trailing)
+
+    # Non-ASCII UTF-8 validation triggered via Stage-1 `has_non_ascii` on >= 128B inputs
+    var long_utf8 = '{"msg":"' + pad55 + pad55 + '🚀日本語café"}'
+    assert_true(long_utf8.byte_length() >= 128)
+    var d_utf8 = parse_json[Mode.Strict](long_utf8)
+    assert_equal(d_utf8["msg"][Kind.Str], pad55 + pad55 + "🚀日本語café")
+
+    var bad_utf8_long = List[Byte](capacity=160)
+    var prefix = '{"x":"' + pad55 + pad55
+    for b in prefix.as_bytes():
+        bad_utf8_long.append(b)
+    bad_utf8_long.append(Byte(0xC0))
+    bad_utf8_long.append(Byte(0xAF))
+    bad_utf8_long.append(Byte(ord('"')))
+    bad_utf8_long.append(Byte(ord("}")))
+    with assert_raises():
+        _ = parse_json[Mode.Strict](Span(bad_utf8_long))
+
+    # --- 2. On-Demand JsonCursor & RFC 6901 JSON Pointer tests ---
+    var doc_src = (
+        '{"skip_me":{"nested":[1,2,{"braces":"} ] { ["}],'
+        '"flag":false,"nil":null},'
+        '"items":['
+        '{"id":10,"name":"alpha","score":1.5,"ok":true,"extra":{"z":1}},'
+        '{"id":20,"name":"beta\\nline","score":-2.25,"ok":false,"extra":[1,2]}'
+        "],"
+        '"special":{"a/b":{"c~d":777,"u64":18446744073709551615}}}'
+    )
+
+    # Streaming cursor walk with fast-skip and early `skip_rest_of_object`
+    var cur = open_cursor[Mode.Strict](doc_src)
+    assert_true(cur.is_object())
+    assert_true(cur.find_field("items"))
+    assert_true(cur.is_array())
+    var id_sum: Int64 = 0
+    var score_sum: Float64 = 0.0
+    var first_name = String()
+    var second_name = String()
+    var idx = 0
+    if cur.enter_array():
+        while True:
+            if cur.enter_object():
+                var got = 0
+                while True:
+                    var k = cur.read_key_span()
+                    if k == "id":
+                        id_sum += cur.read_int64()
+                        got += 1
+                    elif k == "name":
+                        if idx == 0:
+                            first_name = String(cur.read_string_span())
+                        else:
+                            second_name = cur.read_string()
+                        got += 1
+                    elif k == "score":
+                        score_sum += cur.read_float64()
+                        got += 1
+                    else:
+                        cur.skip_value()
+                    if got == 3:
+                        cur.skip_rest_of_object()
+                        break
+                    if not cur.next_object_field():
+                        break
+            idx += 1
+            if not cur.next_array_element():
+                break
+    assert_equal(idx, 2)
+    assert_equal(id_sum, Int64(30))
+    assert_equal(score_sum, -0.75)
+    assert_equal(first_name, "alpha")
+    assert_equal(second_name, "beta\nline")
+
+    # save/restore + raw_span + null/bool/uint64 readers
+    var c2 = open_cursor[Mode.Strict](doc_src)
+    var mark = c2.save()
+    assert_true(c2.at_pointer("/skip_me/flag"))
+    assert_equal(c2.read_bool(), False)
+    c2.restore(mark)
+    assert_true(c2.at_pointer("/skip_me/nil"))
+    assert_true(c2.is_null())
+    c2.read_null()
+    c2.restore(mark)
+    assert_true(c2.at_pointer("/items/0/extra"))
+    assert_equal(String(StringSpan(unsafe_from_utf8=c2.raw_span())), '{"z":1}')
+
+    # Escaped string rejects zero-copy `read_string_span`
+    var c_esc = query_pointer(doc_src, "/items/1/name")
+    with assert_raises():
+        _ = c_esc.read_string_span()
+    assert_equal(c_esc.read_string(), "beta\nline")
+
+    # RFC 6901 JSON Pointer `~1` ('/') and `~0` ('~') unescaping + UInt64 max
+    var p1 = query_pointer(doc_src, "/special/a~1b/c~0d")
+    assert_equal(p1.read_int64(), Int64(777))
+    var p2 = query_pointer[Mode.Trusted](doc_src, "/special/a~1b/u64")
+    assert_equal(p2.read_uint64(), UInt64(18446744073709551615))
+
+    # Empty pointer "" targets root
+    var p_root = query_pointer(doc_src, "")
+    assert_true(p_root.is_object())
+
+    # Missing paths, invalid leading-zero array index, and bad syntax
+    var r_oob = try_query_pointer(doc_src, "/items/99")
+    var oob_err = r_oob.is_err()
+    r_oob^.forget()
+    assert_true(oob_err)
+    var r_lz = try_query_pointer(doc_src, "/items/01")
+    var lz_err = r_lz.is_err()
+    r_lz^.forget()
+    assert_true(lz_err)
+    var r_bad = try_query_pointer(doc_src, "no_leading_slash")
+    var bad_err = r_bad.is_err()
+    r_bad^.forget()
+    assert_true(bad_err)
+    var r_empty = try_open_cursor("")
+    var empty_err = r_empty.is_err()
+    r_empty^.forget()
+    assert_true(empty_err)
 
 
 def main() raises:
