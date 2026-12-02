@@ -281,4 +281,11 @@ struct JsonDocument[
         return self.root().take[*Ts]()
 
     def write_to(self, mut w: Some[Writer]):
-        self.root().write_to(w)
+        self.root()._write_to_hinted(w, max(256, len(self.nodes) * 16))
+
+    def to_json(self) -> String:
+        """Serialize this document directly into a pre-sized compact JSON `String`.
+        """
+        var out = String(capacity_bytes=max(256, len(self.nodes) * 16))
+        self.write_to(out)
+        return out^

@@ -6,29 +6,46 @@ primitives, zero-copy `StringSpan` borrowed fields, containers, `__enum`,
 `__union`, `OneOf`, and arbitrary structs.
 
 Credits:
-- Compile-time pre-quoted `"key":` speculative direct-matching fast path
-  inspired by Stephen Berry's Glaze C++23 reflection JSON library
+- Compile-time pre-quoted `"key":` speculative direct-matching, compile-time
+  perfect-hash out-of-order key dispatch, and single-pass SIMD copy-while-
+  unescaping inspired by Stephen Berry's Glaze C++23 reflection JSON library
   (https://github.com/stephenberry/glaze, MIT).
 """
 
 from std.builtin._enum import __Enum, __Union
 from std.builtin.enum_like import EnumLike
+from std.builtin.globals import global_constant
 from std.builtin.rebind import downcast
 from std.builtin.tuple import __TupleLike
 from std.builtin.variadics import TypeList
 from std.collections import Array, Dict, List, Set, Span
-from std.memory import ImmPointer, MaybeUninit, MutPointer, Pointer, bitcast
+from std.memory import (
+    ImmPointer,
+    MaybeUninit,
+    MutPointer,
+    Pointer,
+    bitcast,
+    unsafe_memcpy,
+)
 from std.sys.info import size_of
 from std.utils import Variant
 
 from ..result import Result
 from ..tape.decode import (
     _decode_string_to_buf_impl,
+    _write_utf8_cp,
     decode_string,
 )
 from ..tape.fast_float import _is_8_digits, _parse_8_digits, parse_float64_at
 from ..tape.key_index import _bytes_equal
-from ..tape.lexer import is_valid_utf8_fast, scan_number, scan_string, skip_ws
+from ..tape.lexer import (
+    _first_match_16,
+    _parse_hex4_inline,
+    is_valid_utf8_fast,
+    scan_number,
+    scan_string,
+    skip_ws,
+)
 from ..tape.node import NodeFlags
 from .attr import (
     _effective_case_name,
@@ -62,6 +79,25 @@ from .reflection import (
 )
 
 comptime _MAX_DIRECT_DEPTH: Int = 512
+
+
+def _build_unesc_lut() -> Array[Byte, 256]:
+    """256-entry JSON unescape LUT: 0 = invalid, 1 = \\uXXXX, else decoded byte.
+    """
+    var lut = Array[Byte, 256](fill=0)
+    lut[ord('"')] = Byte(ord('"'))
+    lut[ord("\\")] = Byte(ord("\\"))
+    lut[ord("/")] = Byte(ord("/"))
+    lut[ord("b")] = Byte(0x08)
+    lut[ord("f")] = Byte(0x0C)
+    lut[ord("n")] = Byte(ord("\n"))
+    lut[ord("r")] = Byte(ord("\r"))
+    lut[ord("t")] = Byte(ord("\t"))
+    lut[ord("u")] = Byte(1)
+    return lut^
+
+
+comptime _UNESC_LUT = _build_unesc_lut()
 
 
 struct _DirectReader[origin: ImmOrigin](Movable):
@@ -328,14 +364,202 @@ struct _DirectReader[origin: ImmOrigin](Movable):
         self.pos = close_q + 1
         return (s_start, s_len, has_esc)
 
+    @inline(.never)
+    def _parse_escaped_string_from(
+        mut self, start: Int, first_bs: Int
+    ) raises -> String:
+        """Single-pass fused SIMD copy + LUT escape decode into stack buffer (heap spill >512B).
+        """
+        var ptr = self.ptr
+        var n = self.n
+        var p = first_bs
+        var prefix_len = first_bs - start
+        ref ulut = global_constant[_UNESC_LUT]()
+
+        # Fast path: decode into a 512-byte stack buffer (zero realloc, enables SSO!).
+        var sbuf = Array[Byte, 512](uninitialized=True)
+        var spill = List[Byte]()
+        var using_spill = False
+        var dst = sbuf.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
+        var cap = 512
+        var op = prefix_len
+
+        if prefix_len + 32 > cap:
+            using_spill = True
+            var init_cap = max(1024, prefix_len + 128)
+            spill.reserve(init_cap)
+            spill.resize(unsafe_uninit_length=init_cap)
+            dst = spill.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
+            cap = init_cap
+        if prefix_len > 0:
+            unsafe_memcpy(
+                dest=dst, src=ptr.unsafe_offset(start), count=prefix_len
+            )
+
+        while True:
+            # At entry to this iteration, `ptr[p] == '\\'`.
+            p += 1
+            if p >= n:
+                raise Error("Unterminated escape sequence in JSON string.")
+            if op + 32 > cap:
+                var new_cap = max(cap * 2, op + 128)
+                if not using_spill:
+                    using_spill = True
+                    spill.reserve(new_cap)
+                    spill.resize(unsafe_uninit_length=new_cap)
+                    unsafe_memcpy(
+                        dest=spill.unsafe_ptr(),
+                        src=sbuf.unsafe_ptr(),
+                        count=op,
+                    )
+                else:
+                    spill.resize(unsafe_uninit_length=new_cap)
+                dst = spill.unsafe_ptr().unsafe_origin_cast[
+                    MutUntrackedOrigin
+                ]()
+                cap = new_cap
+
+            var esc = ulut[Int(ptr[unsafe_offset=p])]
+            p += 1
+            if esc > 1:
+                dst[unsafe_offset=op] = esc
+                op += 1
+            elif esc == 1:
+                if p + 4 > n:
+                    raise Error("Truncated \\u escape in JSON string.")
+                var cp = _parse_hex4_inline(ptr, p)
+                if cp < 0:
+                    raise Error("Invalid hex digits in \\u escape.")
+                p += 4
+                if cp >= 0xD800 and cp <= 0xDBFF:
+                    if (
+                        p + 6 > n
+                        or ptr[unsafe_offset=p] != Byte(ord("\\"))
+                        or ptr[unsafe_offset=p + 1] != Byte(ord("u"))
+                    ):
+                        raise Error("Unpaired high surrogate in JSON string.")
+                    var lo = _parse_hex4_inline(ptr, p + 2)
+                    if lo < 0xDC00 or lo > 0xDFFF:
+                        raise Error("Invalid low surrogate in JSON string.")
+                    p += 6
+                    var scalar = UInt32(
+                        0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00)
+                    )
+                    op = _write_utf8_cp(dst, op, scalar)
+                elif cp >= 0xDC00 and cp <= 0xDFFF:
+                    raise Error("Unexpected lone low surrogate in JSON string.")
+                else:
+                    op = _write_utf8_cp(dst, op, UInt32(cp))
+            else:
+                raise Error("Invalid escape character in JSON string.")
+
+            # Fused speculative 16-byte SIMD copy-while-scanning until next `"`, `\`, or ctrl.
+            while p + 16 <= n:
+                if op + 16 > cap:
+                    var new_cap = max(cap * 2, op + 128)
+                    if not using_spill:
+                        using_spill = True
+                        spill.reserve(new_cap)
+                        spill.resize(unsafe_uninit_length=new_cap)
+                        unsafe_memcpy(
+                            dest=spill.unsafe_ptr(),
+                            src=sbuf.unsafe_ptr(),
+                            count=op,
+                        )
+                    else:
+                        spill.resize(unsafe_uninit_length=new_cap)
+                    dst = spill.unsafe_ptr().unsafe_origin_cast[
+                        MutUntrackedOrigin
+                    ]()
+                    cap = new_cap
+                var v = ptr.unsafe_load[width=16](p)
+                dst.unsafe_store[width=16](op, v)
+                var stop = (
+                    v.eq(Byte(ord('"')))
+                    | v.eq(Byte(ord("\\")))
+                    | v.lt(Byte(0x20))
+                )
+                var idx = _first_match_16(stop)
+                if idx == 16:
+                    p += 16
+                    op += 16
+                    continue
+                p += idx
+                op += idx
+                break
+
+            while p < n:
+                var b = ptr[unsafe_offset=p]
+                if b == Byte(ord('"')):
+                    self.pos = p + 1
+                    return String(
+                        StringSpan(
+                            unsafe_from_utf8=Span(unsafe_ptr=dst, length=op)
+                        )
+                    )
+                if b == Byte(ord("\\")):
+                    break
+                if b < Byte(0x20):
+                    raise Error("Unescaped control character in JSON string.")
+                if op + 1 > cap:
+                    var new_cap = max(cap * 2, op + 128)
+                    if not using_spill:
+                        using_spill = True
+                        spill.reserve(new_cap)
+                        spill.resize(unsafe_uninit_length=new_cap)
+                        unsafe_memcpy(
+                            dest=spill.unsafe_ptr(),
+                            src=sbuf.unsafe_ptr(),
+                            count=op,
+                        )
+                    else:
+                        spill.resize(unsafe_uninit_length=new_cap)
+                    dst = spill.unsafe_ptr().unsafe_origin_cast[
+                        MutUntrackedOrigin
+                    ]()
+                    cap = new_cap
+                dst[unsafe_offset=op] = b
+                op += 1
+                p += 1
+
+            if p >= n:
+                raise Error("Unterminated JSON string.")
+
     @inline(.always)
     def parse_string(mut self) raises -> String:
-        var s_start, s_len, has_esc = self.parse_raw_string()
-        var raw = self.data[s_start : s_start + s_len]
-        if not has_esc:
-            return String(StringSpan(unsafe_from_utf8=raw))
-        var res = decode_string(raw, NodeFlags.HAS_ESCAPE)
-        return res^.take()
+        """Single-pass SIMD JSON string parser (zero-escape fast path + fused unescape).
+        """
+        self.expect_byte(Byte(ord('"')))
+        var start = self.pos
+        var p = start
+        var ptr = self.ptr
+        var n = self.n
+        while p < n:
+            while p + 16 <= n:
+                var v = ptr.unsafe_load[width=16](p)
+                var stop = (
+                    v.eq(Byte(ord('"')))
+                    | v.eq(Byte(ord("\\")))
+                    | v.lt(Byte(0x20))
+                )
+                var idx = _first_match_16(stop)
+                if idx == 16:
+                    p += 16
+                    continue
+                p += idx
+                break
+            if p >= n:
+                break
+            var b = ptr[unsafe_offset=p]
+            if b == Byte(ord('"')):
+                self.pos = p + 1
+                return String(StringSpan(unsafe_from_utf8=self.data[start:p]))
+            if b == Byte(ord("\\")):
+                return self._parse_escaped_string_from(start, p)
+            if b < Byte(0x20):
+                raise Error("Unescaped control character in JSON string.")
+            p += 1
+        raise Error("Unterminated or invalid JSON string.")
 
     @inline(.always)
     def parse_string_span(mut self) raises -> StringSpan[Self.origin]:
@@ -650,6 +874,93 @@ def _struct_has_any_flatten[T: AnyType]() -> Bool:
     return found
 
 
+def _build_first_byte_lut[T: AnyType]() -> Tuple[Bool, Array[Int8, 256]]:
+    """Build a 256-entry direct `first_byte -> field_idx` LUT if all primary keys have distinct first bytes.
+    """
+    comptime nfields = reflect[T].field_count()
+    var tbl = Array[Int8, 256](fill=Int8(-1))
+    var ok = nfields >= 2 and nfields <= 64
+    comptime for fi in range(nfields):
+        comptime if not _field_is_skipped[T, fi]():
+            if ok:
+                comptime P = _effective_field_name[T, fi]()
+                comptime if len(P.as_bytes()) == 0 or not _qkc_is_plain[P]():
+                    ok = False
+                else:
+                    comptime B0 = Int(P.as_bytes()[0])
+                    if tbl[B0] != Int8(-1):
+                        ok = False
+                    else:
+                        tbl[B0] = Int8(fi)
+    return (ok, tbl^)
+
+
+def _min_primary_key_len[T: AnyType]() -> Int:
+    comptime nfields = reflect[T].field_count()
+    var m = 1024
+    comptime for fi in range(nfields):
+        comptime if not _field_is_skipped[T, fi]():
+            var l = len(_effective_field_name[T, fi]().as_bytes())
+            if l < m:
+                m = l
+    return 0 if m == 1024 else m
+
+
+def _phash_table_size[T: AnyType]() -> Int:
+    comptime nfields = reflect[T].field_count()
+    var m = 4
+    while m < nfields * 2 and m < 128:
+        m *= 2
+    return m
+
+
+def _phash_shift[M: Int]() -> UInt64:
+    var bits: UInt64 = 0
+    var v = M
+    while v > 1:
+        v >>= 1
+        bits += 1
+    return UInt64(64) - bits
+
+
+def _build_u16_phash[
+    T: AnyType, M: Int
+]() -> Tuple[Bool, Int, UInt64, Array[Int8, M]]:
+    """Find a 2-byte window offset `off` + multiply-shift salt uniquely hashing all primary keys.
+    """
+    comptime nfields = reflect[T].field_count()
+    comptime MIN_L = _min_primary_key_len[T]()
+    comptime SHIFT = _phash_shift[M]()
+    comptime MASK = UInt64(M - 1)
+    comptime if nfields < 2 or nfields > 64 or MIN_L < 2:
+        return (False, 0, UInt64(0), Array[Int8, M](fill=Int8(-1)))
+
+    comptime MAX_OFF = min(MIN_L - 1, 8)
+    comptime for off in range(MAX_OFF):
+        for s in range(1, 64):
+            var salt = UInt64(s * 2 + 1) * UInt64(0x9E3779B97F4A7C15)
+            var tbl = Array[Int8, M](fill=Int8(-1))
+            var ok = True
+            comptime for fi in range(nfields):
+                comptime if not _field_is_skipped[T, fi]():
+                    if ok:
+                        comptime P = _effective_field_name[T, fi]()
+                        comptime if not _qkc_is_plain[P]():
+                            ok = False
+                        else:
+                            comptime W = UInt64(P.as_bytes()[off]) | (
+                                UInt64(P.as_bytes()[off + 1]) << 8
+                            )
+                            var slot = Int(((W * salt) >> SHIFT) & MASK)
+                            if tbl[slot] != Int8(-1):
+                                ok = False
+                            else:
+                                tbl[slot] = Int8(fi)
+            if ok:
+                return (True, off, salt, tbl^)
+    return (False, 0, UInt64(0), Array[Int8, M](fill=Int8(-1)))
+
+
 def _direct_parse_struct[
     T: Movable & Deinitable
 ](mut reader: _DirectReader[_]) raises -> T:
@@ -790,56 +1101,96 @@ def _direct_parse_struct[
                     reader.pos += 1
                     enter_loop = False
             if enter_loop:
+                comptime _FB_LUT_RES = _build_first_byte_lut[T]()
+                comptime _USE_FB_LUT = _FB_LUT_RES[0]
+                comptime _FB_LUT = _FB_LUT_RES[1]
+
+                comptime _PHASH_M = _phash_table_size[T]()
+                comptime _U16_RES = _build_u16_phash[T, _PHASH_M]()
+                comptime _USE_U16_PHASH = (not _USE_FB_LUT) and _U16_RES[0]
+                comptime _U16_OFF = _U16_RES[1]
+                comptime _U16_SALT = _U16_RES[2]
+                comptime _U16_SHIFT = _phash_shift[_PHASH_M]()
+                comptime _U16_MASK = UInt64(_PHASH_M - 1)
+                comptime _U16_TBL = _U16_RES[3]
+
                 var expected_fi = 0
                 while True:
-                    var k_start, k_len, k_esc = reader.parse_raw_string()
-                    var k_raw = reader.data[k_start : k_start + k_len]
-                    reader.expect_byte(Byte(ord(":")))
-
                     var matched = False
-                    # Fast path: predict JSON keys arrive in struct declaration order.
-                    comptime for fi in range(nfields):
-                        comptime if not _field_is_skipped[T, fi]():
-                            if not matched and expected_fi == fi:
-                                comptime PRIMARY = _effective_field_name[
-                                    T, fi
-                                ]()
-                                if _key_matches_comptime[PRIMARY](k_raw, k_esc):
-                                    matched = True
-                                    expected_fi = fi + 1
-                                    _assign_parsed_field[T, fi](
-                                        reader,
-                                        struct_ptr,
-                                        initialized,
-                                        materialize[PRIMARY](),
-                                    )
 
-                    # Fallback: scan remaining fields/aliases with immediate short-circuit.
+                    # Zero-scan_string speculative direct `"key":` dispatch for out-of-order keys!
+                    comptime if _USE_FB_LUT or _USE_U16_PHASH:
+                        if reader.pos < reader.n and reader.ptr[
+                            unsafe_offset=reader.pos
+                        ] <= Byte(0x20):
+                            reader.skip_ws()
+                        var cand = -1
+                        comptime if _USE_FB_LUT:
+                            if reader.pos + 3 < reader.n and reader.ptr[
+                                unsafe_offset=reader.pos
+                            ] == Byte(ord('"')):
+                                cand = Int(
+                                    global_constant[_FB_LUT]()[
+                                        Int(
+                                            reader.ptr[
+                                                unsafe_offset=reader.pos + 1
+                                            ]
+                                        )
+                                    ]
+                                )
+                        else:
+                            if (
+                                reader.pos + _U16_OFF + 3 < reader.n
+                                and reader.ptr[unsafe_offset=reader.pos]
+                                == Byte(ord('"'))
+                            ):
+                                var w = UInt64(
+                                    bitcast[DType.uint16, 1](
+                                        reader.ptr.unsafe_load[width=2](
+                                            reader.pos + 1 + _U16_OFF
+                                        )
+                                    )
+                                )
+                                var slot = Int(
+                                    ((w * _U16_SALT) >> _U16_SHIFT) & _U16_MASK
+                                )
+                                cand = Int(global_constant[_U16_TBL]()[slot])
+                        if cand >= 0:
+                            comptime for fi in range(nfields):
+                                comptime if not _field_is_skipped[T, fi]():
+                                    if cand == fi:
+                                        comptime PRIMARY = _effective_field_name[
+                                            T, fi
+                                        ]()
+                                        if _match_quoted_key_colon[PRIMARY](
+                                            reader.ptr, reader.pos, reader.n
+                                        ):
+                                            reader.pos += (
+                                                len(PRIMARY.as_bytes()) + 3
+                                            )
+                                            matched = True
+                                            _assign_parsed_field[T, fi](
+                                                reader,
+                                                struct_ptr,
+                                                initialized,
+                                                materialize[PRIMARY](),
+                                            )
+
                     if not matched:
-                        var prev_expected = expected_fi
+                        var k_start, k_len, k_esc = reader.parse_raw_string()
+                        var k_raw = reader.data[k_start : k_start + k_len]
+                        reader.expect_byte(Byte(ord(":")))
+
+                        # Fast path: predict JSON keys arrive in struct declaration order.
                         comptime for fi in range(nfields):
                             comptime if not _field_is_skipped[T, fi]():
-                                if not matched:
+                                if not matched and expected_fi == fi:
                                     comptime PRIMARY = _effective_field_name[
                                         T, fi
                                     ]()
-                                    var is_hit = False
-                                    if prev_expected != fi:
-                                        is_hit = _key_matches_comptime[PRIMARY](
-                                            k_raw, k_esc
-                                        )
-                                    comptime ALIAS_N = _field_alias_count[
-                                        T, fi
-                                    ]()
-                                    comptime for ai in range(ALIAS_N):
-                                        if not is_hit:
-                                            comptime ALIAS = _field_alias_at[
-                                                T, fi, ai
-                                            ]()
-                                            is_hit = _key_matches_comptime[
-                                                ALIAS
-                                            ](k_raw, k_esc)
-                                    if is_hit:
+                                    if _key_matches_comptime[PRIMARY](
+                                        k_raw, k_esc
+                                    ):
                                         matched = True
                                         expected_fi = fi + 1
                                         _assign_parsed_field[T, fi](
@@ -849,17 +1200,57 @@ def _direct_parse_struct[
                                             materialize[PRIMARY](),
                                         )
 
-                    if not matched:
-                        comptime if deny_unknown and not has_flat_dict:
-                            var kstr = decode_string(
-                                k_raw, NodeFlags.HAS_ESCAPE
-                            ).take() if k_esc else String(
-                                StringSpan(unsafe_from_utf8=k_raw)
-                            )
-                            raise Error(String(t"Unknown JSON field '{kstr}'."))
-                        reader.skip_value()
+                        # Fallback: scan remaining fields/aliases with immediate short-circuit.
+                        if not matched:
+                            var prev_expected = expected_fi
+                            comptime for fi in range(nfields):
+                                comptime if not _field_is_skipped[T, fi]():
+                                    if not matched:
+                                        comptime PRIMARY = _effective_field_name[
+                                            T, fi
+                                        ]()
+                                        var is_hit = False
+                                        if prev_expected != fi:
+                                            is_hit = _key_matches_comptime[
+                                                PRIMARY
+                                            ](k_raw, k_esc)
+                                        comptime ALIAS_N = _field_alias_count[
+                                            T, fi
+                                        ]()
+                                        comptime for ai in range(ALIAS_N):
+                                            if not is_hit:
+                                                comptime ALIAS = _field_alias_at[
+                                                    T, fi, ai
+                                                ]()
+                                                is_hit = _key_matches_comptime[
+                                                    ALIAS
+                                                ](k_raw, k_esc)
+                                        if is_hit:
+                                            matched = True
+                                            expected_fi = fi + 1
+                                            _assign_parsed_field[T, fi](
+                                                reader,
+                                                struct_ptr,
+                                                initialized,
+                                                materialize[PRIMARY](),
+                                            )
 
-                    reader.skip_ws()
+                        if not matched:
+                            comptime if deny_unknown and not has_flat_dict:
+                                var kstr = decode_string(
+                                    k_raw, NodeFlags.HAS_ESCAPE
+                                ).take() if k_esc else String(
+                                    StringSpan(unsafe_from_utf8=k_raw)
+                                )
+                                raise Error(
+                                    String(t"Unknown JSON field '{kstr}'.")
+                                )
+                            reader.skip_value()
+
+                    if reader.pos < reader.n and reader.ptr[
+                        unsafe_offset=reader.pos
+                    ] <= Byte(0x20):
+                        reader.skip_ws()
                     var sep = reader.peek()
                     if sep == Byte(ord(",")):
                         reader.pos += 1

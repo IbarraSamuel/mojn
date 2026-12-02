@@ -25,7 +25,7 @@ from .lexer import (
     skip_ws,
 )
 from .node import KeySeg, NO_NODE, Node, NodeFlags, NodeKind
-from .stage1 import build_stage1_index
+from .stage1 import build_stage1_into
 
 comptime MAX_JSON_DEPTH: Int = 512
 comptime _ARRAY_SLOT_THRESHOLD: Int = 8
@@ -391,40 +391,46 @@ def _string_has_escape_indexed(
 
 
 def _parse_tape_indexed[
-    strict: Bool, eager: Bool
-](data: Span[Byte, _]) -> Result[_ParsedTape]:
+    strict: Bool,
+    eager: Bool,
+    index_keys: Bool = True,
+    padded: Bool = False,
+](
+    data: Span[Byte, _],
+    mut positions: List[UInt32],
+    mut backslashes: List[UInt32],
+) -> Result[_ParsedTape]:
     """Stage-1 SIMD structural index + zero-whitespace Stage-2 flat-tape builder.
     """
     var n = len(data)
     var ptr = data.unsafe_ptr()
 
-    var s1 = build_stage1_index[
+    var meta = build_stage1_into[
         check_ctrl=strict,
         track_backslashes=True,
         count_string_bytes=eager,
-    ](ptr, n)
-    if s1.unclosed_string:
+        validate_utf8=strict,
+        padded=padded,
+    ](ptr, n, positions, backslashes)
+    if meta.unclosed_string:
         return .Err(_make_parse_error(data, n, "Unterminated JSON string."))
     comptime if strict:
-        if s1.has_string_ctrl:
+        if meta.has_string_ctrl:
             return .Err(
                 _make_parse_error(
                     data, 0, "Unescaped control character in JSON string."
                 )
             )
-        if s1.has_non_ascii:
-            if not is_valid_utf8_fast(data):
-                return .Err(
-                    Error("JSON parse error: input is not valid UTF-8.")
-                )
+        if not meta.utf8_valid:
+            return .Err(Error("JSON parse error: input is not valid UTF-8."))
 
-    var n_toks = len(s1.positions)
+    var n_toks = len(positions)
     if n_toks == 0:
         return .Err(_make_parse_error(data, 0, "Empty JSON input."))
 
-    var pos_ptr = s1.positions.unsafe_ptr()
-    var bs_len = len(s1.backslashes)
-    var bs_ptr = s1.backslashes.unsafe_ptr()
+    var pos_ptr = positions.unsafe_ptr()
+    var bs_len = len(backslashes)
+    var bs_ptr = backslashes.unsafe_ptr()
     var bs_cursor = 0
 
     # Proven upper bound: any JSON value with T tokens has <= (T + 1) // 2 nodes,
@@ -436,7 +442,7 @@ def _parse_tape_indexed[
     var stack = List[_Frame](capacity=32)
     var esc_scratch = String()
 
-    var arena_cap = max(1, s1.string_bytes) if eager else 0
+    var arena_cap = max(1, meta.string_bytes) if eager else 0
     var arena = List[Byte](capacity=arena_cap)
     var arena_pos = 0
     comptime if eager:
@@ -481,7 +487,7 @@ def _parse_tape_indexed[
             )
             if len(stack) > 0:
                 ref top = stack[len(stack) - 1]
-                if top.is_object:
+                if index_keys and top.is_object:
                     comptime if eager:
                         var key_buf = Span(
                             unsafe_ptr=arena.unsafe_ptr(), length=arena_cap
@@ -615,7 +621,7 @@ def _parse_tape_indexed[
             )
             if len(stack) > 0:
                 ref top = stack[len(stack) - 1]
-                if top.is_object:
+                if index_keys and top.is_object:
                     comptime if eager:
                         var key_buf = Span(
                             unsafe_ptr=arena.unsafe_ptr(), length=arena_cap
@@ -715,7 +721,7 @@ def _parse_tape_indexed[
                 )
             if len(stack) > 0:
                 ref top = stack[len(stack) - 1]
-                if top.is_object:
+                if index_keys and top.is_object:
                     comptime if eager:
                         var key_buf = Span(
                             unsafe_ptr=arena.unsafe_ptr(), length=arena_cap
@@ -781,7 +787,7 @@ def _parse_tape_indexed[
             )
             if len(stack) > 0:
                 ref top = stack[len(stack) - 1]
-                if top.is_object:
+                if index_keys and top.is_object:
                     comptime if eager:
                         var key_buf = Span(
                             unsafe_ptr=arena.unsafe_ptr(), length=arena_cap
@@ -846,7 +852,7 @@ def _parse_tape_indexed[
             )
             if len(stack) > 0:
                 ref top = stack[len(stack) - 1]
-                if top.is_object:
+                if index_keys and top.is_object:
                     comptime if eager:
                         var key_buf = Span(
                             unsafe_ptr=arena.unsafe_ptr(), length=arena_cap
@@ -911,7 +917,7 @@ def _parse_tape_indexed[
             )
             if len(stack) > 0:
                 ref top = stack[len(stack) - 1]
-                if top.is_object:
+                if index_keys and top.is_object:
                     comptime if eager:
                         var key_buf = Span(
                             unsafe_ptr=arena.unsafe_ptr(), length=arena_cap
@@ -975,7 +981,7 @@ def _parse_tape_indexed[
                 )
                 if len(stack) > 0:
                     ref top = stack[len(stack) - 1]
-                    if top.is_object:
+                    if index_keys and top.is_object:
                         var key_buf = Span(
                             unsafe_ptr=arena.unsafe_ptr(), length=arena_cap
                         )
@@ -1025,7 +1031,7 @@ def _parse_tape_indexed[
                 )
                 if len(stack) > 0:
                     ref top = stack[len(stack) - 1]
-                    if top.is_object:
+                    if index_keys and top.is_object:
                         key_index.index_child(
                             top.node_idx,
                             pending_key,
@@ -1203,17 +1209,44 @@ def _parse_tape_indexed[
     return .Ok(_ParsedTape(nodes^, key_index^, arena^, array_slots^, 0))
 
 
+def parse_tape_with_workspace[
+    strict: Bool,
+    eager: Bool = False,
+    index_keys: Bool = True,
+    padded: Bool = False,
+](
+    data: Span[Byte, _],
+    mut positions: List[UInt32],
+    mut backslashes: List[UInt32],
+) -> Result[_ParsedTape]:
+    """Parse RFC 8259 JSON bytes reusing caller-owned Stage-1 workspace buffers.
+    """
+    if not __is_run_in_comptime_interpreter and len(data) >= 128:
+        return _parse_tape_indexed[strict, eager, index_keys, padded](
+            data, positions, backslashes
+        )
+    return parse_tape[strict, eager, index_keys](data)
+
+
 def parse_tape[
-    strict: Bool, eager: Bool = False
+    strict: Bool,
+    eager: Bool = False,
+    index_keys: Bool = True,
 ](data: Span[Byte, _]) -> Result[_ParsedTape]:
     """Parse RFC 8259 JSON bytes into a flat tape of 32-byte `Node`s.
 
     When `eager=True`, strings and keys are copied/unescaped directly into an
     owned byte arena and numbers are decoded inline in a single pass.
+    When `index_keys=False`, skips parse-time `KeyIndex` hash promotion for
+    higher parse throughput on object-heavy documents.
     Uses 64-byte SIMD Stage-1 indexing for runtime inputs >= 128 bytes.
     """
     if not __is_run_in_comptime_interpreter and len(data) >= 128:
-        return _parse_tape_indexed[strict, eager](data)
+        var positions = List[UInt32]()
+        var backslashes = List[UInt32]()
+        return _parse_tape_indexed[strict, eager, index_keys, False](
+            data, positions, backslashes
+        )
 
     comptime if strict:
         if not is_valid_utf8_fast(data):
@@ -1275,7 +1308,7 @@ def parse_tape[
             )
             if len(stack) > 0:
                 ref top = stack[len(stack) - 1]
-                if top.is_object:
+                if index_keys and top.is_object:
                     comptime if eager:
                         var key_buf = Span(
                             unsafe_ptr=arena.unsafe_ptr(), length=n
@@ -1373,7 +1406,7 @@ def parse_tape[
             )
             if len(stack) > 0:
                 ref top = stack[len(stack) - 1]
-                if top.is_object:
+                if index_keys and top.is_object:
                     comptime if eager:
                         var key_buf = Span(
                             unsafe_ptr=arena.unsafe_ptr(), length=n
@@ -1453,7 +1486,7 @@ def parse_tape[
                 )
             if len(stack) > 0:
                 ref top = stack[len(stack) - 1]
-                if top.is_object:
+                if index_keys and top.is_object:
                     comptime if eager:
                         var key_buf = Span(
                             unsafe_ptr=arena.unsafe_ptr(), length=n
@@ -1508,7 +1541,7 @@ def parse_tape[
             )
             if len(stack) > 0:
                 ref top = stack[len(stack) - 1]
-                if top.is_object:
+                if index_keys and top.is_object:
                     comptime if eager:
                         var key_buf = Span(
                             unsafe_ptr=arena.unsafe_ptr(), length=n
@@ -1563,7 +1596,7 @@ def parse_tape[
             )
             if len(stack) > 0:
                 ref top = stack[len(stack) - 1]
-                if top.is_object:
+                if index_keys and top.is_object:
                     comptime if eager:
                         var key_buf = Span(
                             unsafe_ptr=arena.unsafe_ptr(), length=n
@@ -1618,7 +1651,7 @@ def parse_tape[
             )
             if len(stack) > 0:
                 ref top = stack[len(stack) - 1]
-                if top.is_object:
+                if index_keys and top.is_object:
                     comptime if eager:
                         var key_buf = Span(
                             unsafe_ptr=arena.unsafe_ptr(), length=n
@@ -1672,7 +1705,7 @@ def parse_tape[
                 nodes.append(num_node)
                 if len(stack) > 0:
                     ref top = stack[len(stack) - 1]
-                    if top.is_object:
+                    if index_keys and top.is_object:
                         var key_buf = Span(
                             unsafe_ptr=arena.unsafe_ptr(), length=n
                         )
@@ -1713,7 +1746,7 @@ def parse_tape[
                 )
                 if len(stack) > 0:
                     ref top = stack[len(stack) - 1]
-                    if top.is_object:
+                    if index_keys and top.is_object:
                         key_index.index_child(
                             top.node_idx,
                             pending_key,

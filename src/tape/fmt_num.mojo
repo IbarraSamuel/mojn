@@ -3,6 +3,8 @@
 Credits:
 - Two-digit lookup table (`00..99`) integer formatting technique popularized by
   Andrei Alexandrescu ("Three Optimization Tips for C++") and `itoa` / `yyjson`.
+- Multiply-shift 8-digit division-free splitting adapted from `yyjson`
+  (YaoYuan, MIT) / James Anhalt's `jeaiii` algorithm.
 - Shortest round-trip binary-to-decimal float conversion uses the Dragonbox
   algorithm by Junekey Jeon (https://github.com/jk-jeon/dragonbox, Apache-2.0 /
   BSL-1.0) via Mojo stdlib's `std.builtin._format_float._to_decimal`.
@@ -29,7 +31,14 @@ comptime _DIGIT_PAIRS: StaticString = (
 )
 
 comptime MAX_INT_BYTES: Int = 24
-comptime MAX_FLOAT_BYTES: Int = 32
+comptime MAX_FLOAT_BYTES: Int = 40
+
+
+@inline(.always)
+def _store_2(
+    dst: MutPointer[Byte, _], off: Int, lut: ImmPointer[Byte, _], idx: Int
+):
+    dst.unsafe_store[width=2](off, lut.unsafe_load[width=2](idx))
 
 
 @inline(.always)
@@ -45,13 +54,10 @@ def _write_u32_digits_rev(
         var r = Int(v - q * 100) * 2
         v = q
         pos -= 2
-        dst_end[unsafe_offset=pos] = lut[unsafe_offset=r]
-        dst_end[unsafe_offset=pos + 1] = lut[unsafe_offset=r + 1]
+        _store_2(dst_end, pos, lut, r)
     if v >= 10:
-        var r = Int(v) * 2
         pos -= 2
-        dst_end[unsafe_offset=pos] = lut[unsafe_offset=r]
-        dst_end[unsafe_offset=pos + 1] = lut[unsafe_offset=r + 1]
+        _store_2(dst_end, pos, lut, Int(v) * 2)
     else:
         pos -= 1
         dst_end[unsafe_offset=pos] = Byte(ord("0")) + Byte(v)
@@ -64,24 +70,16 @@ def _write_8_digits(
 ):
     """Write exactly 8 zero-padded decimal digits of `val` (< 10^8) to `dst[0..8]`.
     """
-    var hi = val // 10000
-    var lo = val - hi * 10000
-    var h1 = hi // 100
-    var h2 = hi - h1 * 100
-    var l1 = lo // 100
-    var l2 = lo - l1 * 100
-    var i0 = Int(h1) * 2
-    var i1 = Int(h2) * 2
-    var i2 = Int(l1) * 2
-    var i3 = Int(l2) * 2
-    dst[unsafe_offset=0] = lut[unsafe_offset=i0]
-    dst[unsafe_offset=1] = lut[unsafe_offset=i0 + 1]
-    dst[unsafe_offset=2] = lut[unsafe_offset=i1]
-    dst[unsafe_offset=3] = lut[unsafe_offset=i1 + 1]
-    dst[unsafe_offset=4] = lut[unsafe_offset=i2]
-    dst[unsafe_offset=5] = lut[unsafe_offset=i2 + 1]
-    dst[unsafe_offset=6] = lut[unsafe_offset=i3]
-    dst[unsafe_offset=7] = lut[unsafe_offset=i3 + 1]
+    var aa = (UInt64(val) * UInt64(3518437209)) >> 45
+    var bb = UInt64(val) - aa * 10000
+    var a1 = (aa * 5243) >> 19
+    var a2 = aa - a1 * 100
+    var b1 = (bb * 5243) >> 19
+    var b2 = bb - b1 * 100
+    _store_2(dst, 0, lut, Int(a1) * 2)
+    _store_2(dst, 2, lut, Int(a2) * 2)
+    _store_2(dst, 4, lut, Int(b1) * 2)
+    _store_2(dst, 6, lut, Int(b2) * 2)
 
 
 @inline(.always)
@@ -108,23 +106,29 @@ def _format_u64_to_tmp(
 
 @inline(.always)
 def format_u64(val: UInt64, dst: MutPointer[Byte, _]) -> Int:
-    """Format `val` as ASCII decimal into `dst` (capacity >= 20) and return byte count.
+    """Format `val` as ASCII decimal into `dst` (capacity >= 24) and return byte count.
     """
     if val < 10:
         dst[unsafe_offset=0] = Byte(ord("0")) + Byte(val)
         return 1
     var lut = _DIGIT_PAIRS.unsafe_ptr()
     if val < 100:
-        var idx = Int(val) * 2
-        dst[unsafe_offset=0] = lut[unsafe_offset=idx]
-        dst[unsafe_offset=1] = lut[unsafe_offset=idx + 1]
+        _store_2(dst, 0, lut, Int(val) * 2)
         return 2
 
-    var tmp = Array[Byte, 24](uninitialized=True)
+    # 40-byte stack buffer gives 16 bytes of safe tail slack for fixed-width SIMD copy.
+    var tmp = Array[Byte, 40](uninitialized=True)
     var tptr = tmp.unsafe_ptr()
     var pos = _format_u64_to_tmp(val, tptr, lut)
     var n = 24 - pos
-    unsafe_memcpy(dest=dst, src=tptr.unsafe_offset(pos), count=n)
+    var src = tptr.unsafe_offset(pos)
+    if n <= 8:
+        dst.unsafe_store[width=8](0, src.unsafe_load[width=8](0))
+    elif n <= 16:
+        dst.unsafe_store[width=16](0, src.unsafe_load[width=16](0))
+    else:
+        dst.unsafe_store[width=16](0, src.unsafe_load[width=16](0))
+        dst.unsafe_store[width=4](16, src.unsafe_load[width=4](16))
     return n
 
 
@@ -329,7 +333,8 @@ def format_float[
         sig_u64 = UInt64(sig)
 
     # Convert decimal significand `sig_u64` into ASCII digits using 8-digit UInt32 chunks.
-    var d_buf = Array[Byte, 24](uninitialized=True)
+    # 40-byte buffer gives 16 bytes of safe tail slack for fixed-width SIMD copies.
+    var d_buf = Array[Byte, 40](uninitialized=True)
     var d_ptr = d_buf.unsafe_ptr()
     var lut = _DIGIT_PAIRS.unsafe_ptr()
     var d_pos = _format_u64_to_tmp(sig_u64, d_ptr, lut)
@@ -345,11 +350,7 @@ def format_float[
         if ndigits > 1:
             dst[unsafe_offset=out] = Byte(ord("."))
             out += 1
-            unsafe_memcpy(
-                dest=dst.unsafe_offset(out),
-                src=digits.unsafe_offset(1),
-                count=ndigits - 1,
-            )
+            dst.unsafe_store[width=16](out, digits.unsafe_load[width=16](1))
             out += ndigits - 1
 
         dst[unsafe_offset=out] = Byte(ord("e"))
@@ -366,12 +367,9 @@ def format_float[
             var h = abs_e // 100
             var rem = (abs_e - h * 100) * 2
             dst[unsafe_offset=out] = Byte(ord("0") + h)
-            dst[unsafe_offset=out + 1] = lut[unsafe_offset=rem]
-            dst[unsafe_offset=out + 2] = lut[unsafe_offset=rem + 1]
+            _store_2(dst, out + 1, lut, rem)
             return out + 3
-        var rem = abs_e * 2
-        dst[unsafe_offset=out] = lut[unsafe_offset=rem]
-        dst[unsafe_offset=out + 1] = lut[unsafe_offset=rem + 1]
+        _store_2(dst, out, lut, abs_e * 2)
         return out + 2
 
     if sci_exp < 0:
@@ -383,12 +381,16 @@ def format_float[
         for _ in range(z):
             dst[unsafe_offset=out] = Byte(ord("0"))
             out += 1
-        unsafe_memcpy(dest=dst.unsafe_offset(out), src=digits, count=ndigits)
+        dst.unsafe_store[width=16](out, digits.unsafe_load[width=16](0))
+        if ndigits > 16:
+            dst[unsafe_offset=out + 16] = digits[unsafe_offset=16]
         return out + ndigits
 
     if exp >= 0:
         # Integer-valued float: <digits><exp zeros>.0
-        unsafe_memcpy(dest=dst.unsafe_offset(out), src=digits, count=ndigits)
+        dst.unsafe_store[width=16](out, digits.unsafe_load[width=16](0))
+        if ndigits > 16:
+            dst[unsafe_offset=out + 16] = digits[unsafe_offset=16]
         out += ndigits
         for _ in range(exp):
             dst[unsafe_offset=out] = Byte(ord("0"))
@@ -397,16 +399,12 @@ def format_float[
         dst[unsafe_offset=out + 1] = Byte(ord("0"))
         return out + 2
 
-    # Decimal point falls inside `digits`: int_len = sci_exp + 1, frac_len = -exp.
+    # Decimal point falls inside `digits`: int_len = sci_exp + 1 (1..15), frac_len = -exp (1..16).
     var int_len = sci_exp + 1
     var frac_len = ndigits - int_len
-    unsafe_memcpy(dest=dst.unsafe_offset(out), src=digits, count=int_len)
+    dst.unsafe_store[width=16](out, digits.unsafe_load[width=16](0))
     out += int_len
     dst[unsafe_offset=out] = Byte(ord("."))
     out += 1
-    unsafe_memcpy(
-        dest=dst.unsafe_offset(out),
-        src=digits.unsafe_offset(int_len),
-        count=frac_len,
-    )
+    dst.unsafe_store[width=16](out, digits.unsafe_load[width=16](int_len))
     return out + frac_len

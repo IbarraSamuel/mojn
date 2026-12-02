@@ -9,9 +9,12 @@ from std.testing import (
 )
 
 from mojson import (
+    CursorParser,
+    JsonParser,
     Kind,
     KindTag,
     Mode,
+    PaddedJson,
     open_cursor,
     parse_json,
     query_pointer,
@@ -379,6 +382,78 @@ def test_stage1_boundary_and_cursor_pointer() raises:
     var empty_err = r_empty.is_err()
     r_empty^.forget()
     assert_true(empty_err)
+
+
+def test_reusable_parsers_padded_and_unindexed_mode() raises:
+    # Wide object (> 8 keys) + non-ASCII UTF-8 + > 128 bytes to exercise Stage-1
+    var wide_json = (
+        '{"k0":0,"k1":1,"k2":2,"k3":3,"k4":4,"k5":5,"k6":6,"k7":7,'
+        '"k8":8,"k9":9,"k10":"日本語🚀","k11":"escaped\\nvalue",'
+        '"k12":-65.613616999999977,"k13":true,"k14":null,"k15":[10,20,30]}'
+    )
+    var small_json = '{"x":42,"y":"ok"}'
+
+    # 1. Opt-in `index_keys=False` across Strict, Eager, and Trusted modes
+    var d_s_unidx = parse_json[Mode.Strict, index_keys=False](wide_json)
+    var d_e_unidx = parse_json[Mode.Eager, index_keys=False](wide_json)
+    var d_t_unidx = parse_json[Mode.Trusted, index_keys=False](wide_json)
+    assert_equal(d_s_unidx["k9"][Kind.Integer], 9)
+    assert_equal(d_s_unidx["k10"][Kind.Str], "日本語🚀")
+    assert_equal(d_e_unidx["k11"].as_str(), "escaped\nvalue")
+    assert_equal(d_e_unidx["k12"][Kind.Float], -65.613616999999977)
+    assert_equal(d_t_unidx["k15"][2][Kind.Integer], 30)
+
+    # 2. Direct `JsonDocument.to_json()` round-trip (Strict & Eager)
+    var rt_s = d_s_unidx.to_json()
+    var rt_e = d_e_unidx.to_json()
+    assert_equal(parse_json(rt_s)["k10"][Kind.Str], "日本語🚀")
+    assert_equal(parse_json(rt_e)["k11"][Kind.String], "escaped\nvalue")
+    assert_equal(parse_json(rt_e)["k12"][Kind.Float], -65.613616999999977)
+
+    # 3. Reusable `JsonParser` + `PaddedJson` across multiple documents
+    var jp = JsonParser()
+    var pad_wide = PaddedJson(wide_json)
+    var pad_small = PaddedJson(small_json)
+
+    var d1 = jp.parse[Mode.Strict, index_keys=False](wide_json)
+    assert_equal(d1["k10"][Kind.Str], "日本語🚀")
+    var d2 = jp.parse_padded[Mode.Eager, index_keys=False](pad_wide)
+    assert_equal(d2["k12"][Kind.Float], -65.613616999999977)
+    var d3 = jp.parse_padded[Mode.Strict](pad_small)
+    assert_equal(d3["x"][Kind.Integer], 42)
+    var d4 = jp.parse[Mode.Trusted, index_keys=False](wide_json)
+    assert_equal(d4["k15"][1][Kind.Integer], 20)
+
+    # 4. Reusable `CursorParser` + `CursorView` + `PaddedJson` (zero steady-state alloc)
+    var cp_s = CursorParser[Mode.Strict]()
+    var c1 = cp_s.query_pointer(wide_json, "/k15/2")
+    assert_equal(c1.read_int64(), Int64(30))
+    var c2 = cp_s.query_pointer_padded(pad_wide, "/k10")
+    assert_equal(c2.read_string_span(), "日本語🚀")
+    var c3 = cp_s.open_padded(pad_small)
+    assert_true(c3.find_field("y"))
+    assert_equal(c3.read_string_span(), "ok")
+
+    var cp_t = CursorParser[Mode.Trusted]()
+    var c4 = cp_t.query_pointer_padded(pad_wide, "/k12")
+    assert_equal(c4.read_float64(), -65.613616999999977)
+
+    # Fused Stage-1 UTF-8 rejects invalid UTF-8 in PaddedJson under Strict mode
+    var bad_bytes = List[Byte](capacity=160)
+    var pfx = '{"s":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'
+    for b in pfx.as_bytes():
+        bad_bytes.append(b)
+    for _ in range(70):
+        bad_bytes.append(Byte(ord("b")))
+    bad_bytes.append(Byte(0xE2))
+    bad_bytes.append(Byte(0x82))
+    bad_bytes.append(Byte(ord('"')))
+    bad_bytes.append(Byte(ord("}")))
+    var pad_bad = PaddedJson(Span(bad_bytes))
+    with assert_raises():
+        _ = cp_s.open_padded(pad_bad)
+    with assert_raises():
+        _ = jp.parse_padded[Mode.Strict](pad_bad)
 
 
 def main() raises:

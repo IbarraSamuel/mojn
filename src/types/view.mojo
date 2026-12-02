@@ -1458,6 +1458,12 @@ struct Json[
             self.doc_ptr, self.nodes_ptr, self.node_idx, w
         )
 
+    def _write_to_hinted(self, mut w: Some[Writer], hint: Int):
+        comptime is_eager = Self.mode == Mode.Eager
+        _write_node_as_json[is_eager](
+            self.doc_ptr, self.nodes_ptr, self.node_idx, w, hint
+        )
+
 
 # --- Typed Container Views ---
 

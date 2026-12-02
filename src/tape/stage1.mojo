@@ -1,9 +1,12 @@
-"""64-byte SIMD Stage-1 structural indexer for RFC 8259 JSON.
+"""64-byte SIMD Stage-1 structural indexer with fused Keiser-Lemire UTF-8 validation.
 
 Credits:
 - Algorithm & bit algebra from Geoff Langdale & Daniel Lemire (2019),
   "Parsing Gigabytes of JSON per Second" (VLDB Journal, arXiv:1902.08318,
   https://github.com/simdjson/simdjson, Apache-2.0).
+- Fused Keiser-Lemire SIMD UTF-8 validation from John Keiser & Daniel Lemire
+  (2020), "Validating UTF-8 In Less Than One Instruction Per Byte"
+  (simdjson / simdutf, Apache-2.0).
 - Mojo NEON/x86 LLVM intrinsic feature-gating (`_has_feature["aes"]`/`pclmul`,
   `llvm.aarch64.neon.addp.v16i8`, `llvm.aarch64.neon.pmull64`, comptime guard)
   adapted from Brian Grenier's EmberJson (https://github.com/bgreni/EmberJson,
@@ -15,6 +18,8 @@ from std.collections import Array, List, Span
 from std.memory import ImmPointer, MutPointer, bitcast, pack_bits, unsafe_memcpy
 from std.sys.info import CompilationTarget
 from std.sys.intrinsics import llvm_intrinsic
+
+from .lexer import _utf8_check_chunk16, _utf8_step16
 
 comptime _U8x16 = SIMD[DType.uint8, 16]
 comptime _B16 = SIMD[DType.bool, 16]
@@ -53,17 +58,19 @@ comptime _NEON_BIT_MASK = _U8x16(
 )
 
 comptime _STAGE1_SLACK: Int = 16
+comptime STAGE1_PADDING: Int = 64
 
 
 @inline(.always)
-def _movemask_u8x64(m0: _U8x16, m1: _U8x16, m2: _U8x16, m3: _U8x16) -> UInt64:
-    """Pack four 16-byte `0xFF`/`0x00` masks into a single 64-bit bitmask."""
+def _movemask_b64(b0: _B16, b1: _B16, b2: _B16, b3: _B16) -> UInt64:
+    """Pack four 16-lane bool masks into a 64-bit bitmask via NEON `addp` tree.
+    """
     comptime if _NEON:
         if not __is_run_in_comptime_interpreter:
-            var t0 = m0 & _NEON_BIT_MASK
-            var t1 = m1 & _NEON_BIT_MASK
-            var t2 = m2 & _NEON_BIT_MASK
-            var t3 = m3 & _NEON_BIT_MASK
+            var t0 = b0.select(_NEON_BIT_MASK, _U8x16(0))
+            var t1 = b1.select(_NEON_BIT_MASK, _U8x16(0))
+            var t2 = b2.select(_NEON_BIT_MASK, _U8x16(0))
+            var t3 = b3.select(_NEON_BIT_MASK, _U8x16(0))
             var s0 = llvm_intrinsic["llvm.aarch64.neon.addp.v16i8", _U8x16](
                 t0, t1
             )
@@ -73,24 +80,6 @@ def _movemask_u8x64(m0: _U8x16, m1: _U8x16, m2: _U8x16, m3: _U8x16) -> UInt64:
             s0 = llvm_intrinsic["llvm.aarch64.neon.addp.v16i8", _U8x16](s0, s1)
             s0 = llvm_intrinsic["llvm.aarch64.neon.addp.v16i8", _U8x16](s0, s0)
             return bitcast[DType.uint64, 2](s0)[0]
-    return (
-        UInt64(pack_bits(m0.ne(0)))
-        | (UInt64(pack_bits(m1.ne(0))) << 16)
-        | (UInt64(pack_bits(m2.ne(0))) << 32)
-        | (UInt64(pack_bits(m3.ne(0))) << 48)
-    )
-
-
-@inline(.always)
-def _movemask_b64(b0: _B16, b1: _B16, b2: _B16, b3: _B16) -> UInt64:
-    comptime if _NEON:
-        if not __is_run_in_comptime_interpreter:
-            return _movemask_u8x64(
-                b0.select(_U8x16(0xFF), _U8x16(0)),
-                b1.select(_U8x16(0xFF), _U8x16(0)),
-                b2.select(_U8x16(0xFF), _U8x16(0)),
-                b3.select(_U8x16(0xFF), _U8x16(0)),
-            )
     return (
         UInt64(pack_bits(b0))
         | (UInt64(pack_bits(b1)) << 16)
@@ -214,6 +203,28 @@ def _scatter_bits(
     count += cnt
 
 
+@inline(.never)
+def _append_backslashes(
+    mut backslashes: List[UInt32], mut mask: UInt64, base: UInt32
+):
+    """Cold helper appending string-interior backslash offsets (keeps hot loop registers clean).
+    """
+    while mask != 0:
+        backslashes.append(base + UInt32(count_trailing_zeros(mask)))
+        mask &= mask - 1
+
+
+@fieldwise_init
+struct Stage1Meta(Copyable, Movable, TrivialRegisterPassable):
+    """Summary metadata produced by `build_stage1_into`."""
+
+    var string_bytes: Int
+    var has_non_ascii: Bool
+    var utf8_valid: Bool
+    var has_string_ctrl: Bool
+    var unclosed_string: Bool
+
+
 struct Stage1Index(Movable):
     """Output of 64-byte SIMD Stage-1 structural indexing."""
 
@@ -221,6 +232,7 @@ struct Stage1Index(Movable):
     var backslashes: List[UInt32]
     var string_bytes: Int
     var has_non_ascii: Bool
+    var utf8_valid: Bool
     var has_string_ctrl: Bool
     var unclosed_string: Bool
 
@@ -228,42 +240,48 @@ struct Stage1Index(Movable):
         out self,
         var positions: List[UInt32],
         var backslashes: List[UInt32],
-        string_bytes: Int,
-        has_non_ascii: Bool,
-        has_string_ctrl: Bool,
-        unclosed_string: Bool,
+        meta: Stage1Meta,
     ):
         self.positions = positions^
         self.backslashes = backslashes^
-        self.string_bytes = string_bytes
-        self.has_non_ascii = has_non_ascii
-        self.has_string_ctrl = has_string_ctrl
-        self.unclosed_string = unclosed_string
+        self.string_bytes = meta.string_bytes
+        self.has_non_ascii = meta.has_non_ascii
+        self.utf8_valid = meta.utf8_valid
+        self.has_string_ctrl = meta.has_string_ctrl
+        self.unclosed_string = meta.unclosed_string
 
     def into_parts(deinit self) -> Tuple[List[UInt32], List[UInt32]]:
         return (self.positions^, self.backslashes^)
 
 
-def build_stage1_index[
+def build_stage1_into[
     check_ctrl: Bool = True,
     track_backslashes: Bool = True,
     count_string_bytes: Bool = False,
-](ptr: ImmPointer[Byte, _], n: Int) -> Stage1Index:
-    """Index all JSON structural tokens (operators, real quotes, scalar starts) in 64B SIMD blocks.
+    validate_utf8: Bool = False,
+    padded: Bool = False,
+](
+    ptr: ImmPointer[Byte, _],
+    n: Int,
+    mut positions: List[UInt32],
+    mut backslashes: List[UInt32],
+) -> Stage1Meta:
+    """Index all JSON structural tokens in 64B SIMD blocks into reusable `positions` / `backslashes`.
 
-    Also tracks whether any non-ASCII byte (>= 0x80) was observed so callers can
-    skip a separate UTF-8 validation pass on pure-ASCII inputs, and optionally
-    computes an exact upper bound on total string bytes for eager arena sizing.
-    Requires zero heap copies of the input buffer (stages only the final <64B tail
-    through a zeroed stack array).
+    When `validate_utf8=True` (and byte-shuffle SIMD is available at runtime),
+    runs Keiser-Lemire UTF-8 validation inline inside the same 64B loop (zero
+    second memory pass, zero overhead on pure-ASCII chunks).
+    When `padded=True`, assumes `ptr` has at least `STAGE1_PADDING` (64) readable
+    bytes past `n`, eliminating the final stack tail copy.
     """
-    var cap = n + _STAGE1_SLACK
-    var positions = List[UInt32](capacity=cap)
-    positions.resize(unsafe_uninit_length=cap)
+    var needed = n + _STAGE1_SLACK
+    if positions.capacity() < needed:
+        positions.reserve(needed)
+    positions.resize(unsafe_uninit_length=needed)
+    backslashes.clear()
+
     var pos_ptr = positions.unsafe_ptr()
     var pos_count = 0
-
-    var backslashes = List[UInt32]()
 
     var prev_esc_carry: UInt64 = 0
     var prev_in_string: UInt64 = 0
@@ -272,6 +290,11 @@ def build_stage1_index[
     var non_ascii_acc = _U8x16(0)
     var string_bytes = 0
 
+    # Fused Keiser-Lemire SIMD UTF-8 state (active when validate_utf8=True).
+    var utf8_err = _U8x16(0)
+    var utf8_prev = _U8x16(0)
+    var utf8_prev_inc = _U8x16(0)
+
     var offset = 0
     while offset + 64 <= n:
         var c0 = ptr.unsafe_load[width=16](offset)
@@ -279,7 +302,22 @@ def build_stage1_index[
         var c2 = ptr.unsafe_load[width=16](offset + 32)
         var c3 = ptr.unsafe_load[width=16](offset + 48)
 
-        comptime if check_ctrl:
+        comptime if validate_utf8 and _HAS_BYTE_SHUFFLE:
+            if not __is_run_in_comptime_interpreter:
+                var hi_or = c0 | c1 | c2 | c3
+                if (hi_or & _U8x16(0x80)).reduce_or() == 0:
+                    utf8_err |= utf8_prev_inc
+                    utf8_prev_inc = _U8x16(0)
+                    utf8_prev = c3
+                else:
+                    non_ascii_acc |= hi_or
+                    _utf8_step16(c0, utf8_prev, utf8_prev_inc, utf8_err)
+                    _utf8_step16(c1, utf8_prev, utf8_prev_inc, utf8_err)
+                    _utf8_step16(c2, utf8_prev, utf8_prev_inc, utf8_err)
+                    _utf8_step16(c3, utf8_prev, utf8_prev_inc, utf8_err)
+            else:
+                non_ascii_acc |= c0 | c1 | c2 | c3
+        elif check_ctrl:
             non_ascii_acc |= c0 | c1 | c2 | c3
 
         var cl0 = _classify_16(c0)
@@ -323,23 +361,20 @@ def build_stage1_index[
             string_bytes += Int(pop_count(in_string))
 
         comptime if check_ctrl:
-            if in_string != 0:
-                var ctrl = _movemask_b64(
-                    c0.lt(Byte(0x20)),
-                    c1.lt(Byte(0x20)),
-                    c2.lt(Byte(0x20)),
-                    c3.lt(Byte(0x20)),
-                )
-                string_ctrl_err |= ctrl & in_string
+            if min(min(c0, c1), min(c2, c3)).reduce_min() < Byte(0x20):
+                if in_string != 0:
+                    var ctrl = _movemask_b64(
+                        c0.lt(Byte(0x20)),
+                        c1.lt(Byte(0x20)),
+                        c2.lt(Byte(0x20)),
+                        c3.lt(Byte(0x20)),
+                    )
+                    string_ctrl_err |= ctrl & in_string
 
         comptime if track_backslashes:
             var str_bs = bs & in_string
             if str_bs != 0:
-                var b = str_bs
-                var base = UInt32(offset)
-                while b != 0:
-                    backslashes.append(base + UInt32(count_trailing_zeros(b)))
-                    b &= b - 1
+                _append_backslashes(backslashes, str_bs, UInt32(offset))
 
         var structural_ops = (op & ~in_string) | real_quotes
         var scalar = ~(ws | op | real_quotes | in_string)
@@ -350,18 +385,57 @@ def build_stage1_index[
         _scatter_bits(structurals, UInt32(offset), pos_ptr, pos_count)
         offset += 64
 
-    # Final partial tail (< 64 bytes), staged through a zeroed stack buffer.
+    # Final partial tail (< 64 bytes).
     var rem = n - offset
     if rem > 0:
-        var tail = Array[Byte, 64](fill=0)
-        var tptr = tail.unsafe_ptr()
-        unsafe_memcpy(dest=tptr, src=ptr.unsafe_offset(offset), count=rem)
-        var c0 = tptr.unsafe_load[width=16](0)
-        var c1 = tptr.unsafe_load[width=16](16)
-        var c2 = tptr.unsafe_load[width=16](32)
-        var c3 = tptr.unsafe_load[width=16](48)
+        var c0: _U8x16
+        var c1: _U8x16
+        var c2: _U8x16
+        var c3: _U8x16
+        comptime if padded:
+            c0 = ptr.unsafe_load[width=16](offset)
+            c1 = ptr.unsafe_load[width=16](offset + 16)
+            c2 = ptr.unsafe_load[width=16](offset + 32)
+            c3 = ptr.unsafe_load[width=16](offset + 48)
+        else:
+            var tail = Array[Byte, 64](fill=0)
+            var tptr = tail.unsafe_ptr()
+            unsafe_memcpy(dest=tptr, src=ptr.unsafe_offset(offset), count=rem)
+            c0 = tptr.unsafe_load[width=16](0)
+            c1 = tptr.unsafe_load[width=16](16)
+            c2 = tptr.unsafe_load[width=16](32)
+            c3 = tptr.unsafe_load[width=16](48)
 
-        comptime if check_ctrl:
+        comptime if validate_utf8 and _HAS_BYTE_SHUFFLE:
+            if not __is_run_in_comptime_interpreter:
+                # Validate valid bytes `[0..rem)` in 16B steps; padded bytes are zero (ASCII).
+                if rem > 0:
+                    var t_i = 0
+                    while t_i + 16 <= rem:
+                        var tc = c0 if t_i == 0 else (c1 if t_i == 16 else c2)
+                        _utf8_step16(tc, utf8_prev, utf8_prev_inc, utf8_err)
+                        t_i += 16
+                    if t_i < rem:
+                        var partial: _U8x16
+                        comptime if padded:
+                            # Mask bytes at/past `rem` to 0 so padding never affects UTF-8.
+                            var pbuf = Array[Byte, 16](fill=0)
+                            unsafe_memcpy(
+                                dest=pbuf.unsafe_ptr(),
+                                src=ptr.unsafe_offset(offset + t_i),
+                                count=rem - t_i,
+                            )
+                            partial = pbuf.unsafe_ptr().unsafe_load[width=16](0)
+                        else:
+                            partial = c0 if t_i == 0 else (
+                                c1 if t_i == 16 else (c2 if t_i == 32 else c3)
+                            )
+                        _utf8_check_chunk16(partial, utf8_prev, utf8_err)
+                    else:
+                        utf8_err |= utf8_prev_inc
+            else:
+                non_ascii_acc |= c0 | c1 | c2 | c3
+        elif check_ctrl:
             non_ascii_acc |= c0 | c1 | c2 | c3
 
         var cl0 = _classify_16(c0)
@@ -432,11 +506,7 @@ def build_stage1_index[
         comptime if track_backslashes:
             var str_bs = bs & in_string
             if str_bs != 0:
-                var b = str_bs
-                var base = UInt32(offset)
-                while b != 0:
-                    backslashes.append(base + UInt32(count_trailing_zeros(b)))
-                    b &= b - 1
+                _append_backslashes(backslashes, str_bs, UInt32(offset))
 
         var structural_ops = (op & ~in_string) | real_quotes
         var scalar = ~(ws | op | real_quotes | in_string) & valid_mask
@@ -444,14 +514,41 @@ def build_stage1_index[
 
         var structurals = structural_ops | scalar_start
         _scatter_bits(structurals, UInt32(offset), pos_ptr, pos_count)
+    else:
+        comptime if validate_utf8 and _HAS_BYTE_SHUFFLE:
+            if not __is_run_in_comptime_interpreter:
+                utf8_err |= utf8_prev_inc
 
     positions.resize(unsafe_uninit_length=pos_count)
     var has_non_ascii = (non_ascii_acc & _U8x16(0x80)).reduce_or() != 0
-    return Stage1Index(
-        positions^,
-        backslashes^,
+    var utf8_ok = True
+    comptime if validate_utf8 and _HAS_BYTE_SHUFFLE:
+        if not __is_run_in_comptime_interpreter:
+            utf8_ok = utf8_err.reduce_or() == 0
+    return Stage1Meta(
         string_bytes,
         has_non_ascii,
+        utf8_ok,
         string_ctrl_err != 0,
         prev_in_string != 0,
     )
+
+
+def build_stage1_index[
+    check_ctrl: Bool = True,
+    track_backslashes: Bool = True,
+    count_string_bytes: Bool = False,
+    validate_utf8: Bool = False,
+    padded: Bool = False,
+](ptr: ImmPointer[Byte, _], n: Int) -> Stage1Index:
+    """Allocate and build a `Stage1Index` in 64B SIMD blocks."""
+    var positions = List[UInt32](capacity=n + _STAGE1_SLACK)
+    var backslashes = List[UInt32]()
+    var meta = build_stage1_into[
+        check_ctrl=check_ctrl,
+        track_backslashes=track_backslashes,
+        count_string_bytes=count_string_bytes,
+        validate_utf8=validate_utf8,
+        padded=padded,
+    ](ptr, n, positions, backslashes)
+    return Stage1Index(positions^, backslashes^, meta)

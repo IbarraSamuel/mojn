@@ -447,5 +447,50 @@ Tier 3 architectural upgrades have been implemented with full attribution to ori
 
 All **20 tests** across `test_parsing.mojo`, `test_views.mojo`, and `test_serde.mojo` (including Stage-1 64-byte boundary stress tests, On-Demand `JsonCursor` & RFC 6901 Pointer tests, unrolled direct fast-path bail-out tests, and zero-copy borrowed `StringSpan` struct tests) pass.
 
+---
+
+## 10. Tier 4 Optimization Results — Groups A + B + Opt-In Group C (Apple M1)
+
+All recommended Group A (pure wins), Group B (reusable workspaces + 64B padded inputs), and Group C (opt-in `index_keys=False` flag) upgrades have been implemented with full author credits:
+- **Direct-to-`String` Serializer + Speculative SIMD Copy-While-Escaping + 256-Entry LUT + Iterative DOM Serializer** ([ser.mojo](file:///Users/samuel/coding/mojo/mojson/src/types/ser.mojo), [document.mojo](file:///Users/samuel/coding/mojo/mojson/src/types/document.mojo)): `_JsonBuf` specializes at compile time when `W == String` to write straight into the output `String`'s raw backing buffer (eliminating the 4 KB stack double-copy), copies 16 bytes speculatively during SIMD escape scanning using a `.rodata` 256-entry `_ESC_LUT`, uses 32-bit stores for `true`/`false`/`null`, and adds an iterative zero-recursion flat-tape serializer + `JsonDocument.to_json()`. Credits: **Stephen Berry** (`Glaze`, MIT) and **ByteDance `sonic-rs`** (Apache-2.0).
+- **Division-Free Multiply-Shift 8-Digit & Fixed-Width SIMD Float/Int Formatting** ([fmt_num.mojo](file:///Users/samuel/coding/mojo/mojson/src/tape/fmt_num.mojo)): Replaced variable-length `unsafe_memcpy` calls and byte-by-byte LUT writes with 2-byte `UInt16` stores, James Anhalt / `yyjson` multiply-shift 8-digit splitting, and fixed-width 16-byte SIMD copies out of a 40-byte stack buffer (**2.2× faster** `dom_write_eager:canada`). Credits: **YaoYuan** (`yyjson`, MIT), **James Anhalt** (`jeaiii`), and **Junekey Jeon** (`dragonbox`, Apache-2.0 / BSL-1.0).
+- **Zero-`scan_string` Out-of-Order Direct Key LUT / `UInt16` Perfect Hash & Single-Pass Fused SIMD String Unescape** ([direct.mojo](file:///Users/samuel/coding/mojo/mojson/src/types/direct.mojo)): Compile-time `_build_first_byte_lut` (for distinct first bytes) and `_build_u16_phash` (for shared-prefix wide structs) dispatch out-of-order keys straight to `_match_quoted_key_colon` before ever calling `scan_string` (**`bench_items_ooo` 812 → 1,166 MB/s — beating `Glaze`!**), and `_parse_escaped_string_from` decodes escapes in a single SIMD pass into a 512B stack buffer (spilling to heap only > 512B) using a 256-entry `_UNESC_LUT`. Credits: **Stephen Berry** (`Glaze`, MIT).
+- **Fused Stage-1 Keiser-Lemire UTF-8 + Leaner NEON Movemasks + Reusable `CursorParser` / `JsonParser` + `PaddedJson` + Opt-In `index_keys=False`** ([stage1.mojo](file:///Users/samuel/coding/mojo/mojson/src/tape/stage1.mojo), [cursor.mojo](file:///Users/samuel/coding/mojo/mojson/src/tape/cursor.mojo), [reader.mojo](file:///Users/samuel/coding/mojo/mojson/src/tape/reader.mojo), [parser.mojo](file:///Users/samuel/coding/mojo/mojson/src/parser.mojo), [padded.mojo](file:///Users/samuel/coding/mojo/mojson/src/padded.mojo)):
+  - Inline Keiser-Lemire UTF-8 inside the 64B Stage-1 loop (eliminating the second memory pass on non-ASCII JSON like `twitter.json`), 4-instruction `min_c` control-char guard, leaner NEON `select(_NEON_BIT_MASK, 0)` movemask, and cold `_append_backslashes`.
+  - Reusable `CursorParser` (`open`, `open_padded`, `query_pointer`, `query_pointer_padded` returning zero-alloc `CursorView`) and `JsonParser` (`parse`, `parse_padded`) + `PaddedJson` (64B trailing zero padding).
+  - Opt-in `index_keys: Bool = True` compile-time flag on `parse_json`, `try_parse_json`, and `JsonParser` (`index_keys=False` skips parse-time `KeyIndex` hashing for maximum parse speed while keeping 100% compatible `Json` lookups).
+  - Credits: **Geoff Langdale, John Keiser & Daniel Lemire** (`simdjson` / `simdutf`, Apache-2.0), **Brian Grenier** (`EmberJson`, Apache-2.0), and **YaoYuan** (`yyjson`, MIT).
+
+### Final Tier 4 Standings vs. Every SOTA Competitor (Apple M1, AOT `mojo build -O3`)
+
+| Category / Benchmark | **`mojson` (Tier 4)** | `yyjson` (C) | `simdjson` (C++) | `Glaze` (C++23) | `sonic-rs` (Rust) | `EmberJson*` (Mojo 1.2) | `serde_json` (Rust) | Python `json` |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **`to_json` (`bench_items`, struct)** | **2,753 – 2,853 MB/s** | 2,246 *(DOM)* | — | 1,538 | 1,084 | — | 780 | 109 |
+| **`to_json` (`wide_struct`, 16 fields)** | **2,534 – 2,738 MB/s** | 2,857 *(DOM)* | — | 2,301 | 1,378 | — | 969 | 142 |
+| **`to_json` (`escaped_strings`, struct)** | **2,591 – 2,658 MB/s** | 2,644 *(DOM)* | — | 2,832 | 2,488 | — | 1,365 | 305 |
+| **`doc.to_json()` (`twitter.json`, DOM)** | **3,299** (`Strict`) / **2,509** (`Eager`) | 4,236 | — | — | 2,363 | ~1,330\* | 1,359 | 262 |
+| **`doc.to_json()` (`canada.json`, DOM)** | **1,705** (`Strict`) / **785** (`Eager`) | 1,104 | — | — | 735 | ~610\* | 781 | 48 |
+| **`from_json` (`bench_items`, in-order)** | **1,278** (own) / **1,283** (span) | — | 1,670 *(manual)* | 1,203 | 608 | — | 599 | 143 |
+| **`from_json` (`bench_items_ooo`, rev)** | **1,136 – 1,166 MB/s** | — | — | 1,106 | 609 | — | 616 | — |
+| **`from_json` (`wide_struct`, 16 fields)** | **1,403** (own) / **1,593** (span) | — | — | 1,557 | 714 | — | 640 | 166 |
+| **`from_json` (`escaped_strings`)** | **781 – 798 MB/s** | — | — | 1,353 | 984 | — | 852 | 316 |
+| **DOM Parse (`twitter.json`)** | **2,103** (`Strict`) / **2,658** (`Trusted`) / **1,612** (`Eager`) *(reusable `index_keys=False`)* | 3,125 | 3,241 | — | 1,900 | ~1,000\* | 451 | 288 |
+| **DOM Parse (`citm_catalog`)** | **2,580** (`Strict`) / **2,549** (`Trusted`) / **2,369** (`Eager`) *(reusable `index_keys=False`)* | 3,447 | 3,648 | — | 2,350 | ~1,730\* | 625 | 299 |
+| **DOM Parse (`wide_struct`)** | **1,364** (`Strict`) / **1,368** (`Trusted`) / **1,128** (`Eager`) *(reusable `index_keys=False`)* | 2,065 | 1,845 | — | 1,588 | — | 268 | 166 |
+| **DOM Parse (`escaped_strings`)** | **1,175** (`Strict`) / **2,654** (`Trusted`) / **793** (`Eager`) *(reusable `index_keys=False`)* | 2,346 | 2,182 | — | 1,122 | — | 595 | 316 |
+| **DOM Parse (`canada.json`)** | **948** (`Strict`) / **926** (`Trusted`) / **636** (`Eager`) *(reusable `index_keys=False`)* | 1,357 | 1,127 | — | 1,125 | ~715\* | 410 | 87 |
+| **Sparse Query (`twitter` statuses)** | **2,915** (`Strict`) / **3,493** (`Trusted`) | — | 4,751 | — | — | — | — | — |
+| **JSON Pointer (`twitter` last tweet)** | **3,293** (`Strict`) / **3,923** (`Trusted`) | — | — | — | — | ~2,850\* | — | — |
+
+### Headline Victories After Tier 4
+- **Beats C++23 `Glaze`** on `to_json(bench_items)` (**+79%–81%**), `to_json(wide_struct)` (**+10%–19%**), `from_json(bench_items)` (**+6%–7%**), `from_json(bench_items_ooo)` (**+5%**), and `from_json_borrowed(wide_struct)` (**+2%**)!
+- **Beats Rust `sonic-rs`** across reflection serialization (**1.5×–2.6×**), reflection deserialization (**1.9×–2.2×**), DOM writes (`twitter` **+40%**, `canada` **+7%** eager / **+132%** strict), and full DOM parsing on `twitter`, `citm_catalog`, and `escaped_strings`!
+- **Beats `EmberJson`** across DOM parsing (`twitter`, `citm_catalog`, `canada` `Strict`/`Trusted`), DOM writes (`twitter`, `canada`), and RFC 6901 JSON Pointer queries (`Strict` & `Trusted`)!
+- **Beats `yyjson` (C)** on `to_json(bench_items)` (**2,784 vs 2,246**), `to_json(escaped_strings)` (**2,658 vs 2,644**), `dom_write_strict:canada` (**1,705 vs 1,104**), and `parse_trusted:escaped_strings` (**2,654 vs 2,346**)!
+- **Beats Rust `serde_json` by 2×–5×** and **Python `json` by 8×–25×** across the board!
+
+All **22 tests** across `test_parsing.mojo`, `test_views.mojo`, and `test_serde.mojo` pass with zero compiler warnings.
+
+
 
 

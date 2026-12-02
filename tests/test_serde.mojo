@@ -383,6 +383,39 @@ def test_direct_unrolled_fast_path_and_borrowed_string_span() raises:
     with assert_raises():
         _ = from_json[OptTailRec]('{"id":1,"label":"owned_string","note":123}')
 
+    # Long escaped string (> 512B) exercises stack-to-heap spill in fused unescaper
+    var long_body = String()
+    for _ in range(40):
+        long_body += 'line\\t\\"quoted\\"\\n'
+    var long_json = '{"a":7,"b":"' + long_body + '"}'
+    var parsed_long = from_json[StrictPair](long_json)
+    assert_equal(parsed_long.a, Int64(7))
+    assert_equal(parsed_long.b.byte_length(), 40 * 14)
+    # Round-trip through direct-to-String serializer (including > 512B escapes)
+    var re_ser = to_json(parsed_long)
+    var parsed_long2 = from_json[StrictPair](re_ser)
+    assert_equal(parsed_long2, parsed_long)
+
+
+@fieldwise_init
+struct SharedPrefixWide(Copyable, Equatable, Movable, Writable):
+    var f0_a: Int64
+    var f1_b: Int64
+    var f2_c: Int64
+    var f3_d: Int64
+    var f4_e: String
+    var f5_f: Bool
+
+
+def test_shared_prefix_ooo_u16_phash() raises:
+    # All 6 fields share first byte 'f' -> exercises `_build_u16_phash` out-of-order dispatch!
+    var ooo = (
+        '{"f5_f":true,"f4_e":"hello\\nworld","f3_d":30,'
+        '"f2_c":20,"f1_b":10,"f0_a":5}'
+    )
+    var rec = from_json[SharedPrefixWide](ooo)
+    assert_equal(rec, SharedPrefixWide(5, 10, 20, 30, "hello\nworld", True))
+
 
 def main() raises:
     TestSuite.discover_tests[__functions_in_module()]().run()
