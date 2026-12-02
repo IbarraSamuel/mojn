@@ -2,28 +2,146 @@
 
 Fast, RFC 8259 compliant flat-tape JSON parser, zero-copy views, and compile-time reflection serde library for Mojo.
 
+- **RFC 8259 & RFC 3629 UTF-8 compliant** with 16-byte SIMD scanning and `line:col` diagnostics
+- **Zero-copy views & adaptive lookups** backed by a cache-friendly 32-byte flat tape
+- **Zero-boilerplate bidirectional serde** via Mojo compile-time reflection and `@__annotation(json_attr....)`
+- **Zero-tape direct streaming deserializer** (`from_json[T]`) straight into `MaybeUninit[T]`
+- **Memory-mapped files & `comptime` parsing** out of the box
+
+---
+
+## Table of Contents
+
+- [Features](#features)
+- [Installation](#installation)
+- [Quickstart](#quickstart)
+- [Examples](#examples)
+  - [Parsing Modes & Ownership](#parsing-modes--ownership)
+  - [Dynamic Views, Fast Casts & Iterators](#dynamic-views-fast-casts--iterators)
+  - [Memory-Mapped File Parsing](#memory-mapped-file-parsing)
+  - [Compile-Time (`comptime`) JSON Parsing](#compile-time-comptime-json-parsing)
+  - [Non-Raising Error Handling (`Result`)](#non-raising-error-handling-result)
+  - [Struct Serde & Schema Annotations](#struct-serde--schema-annotations)
+  - [Enums, Unions, `OneOf` & Ad-Hoc `Variant`](#enums-unions-oneof--ad-hoc-variant)
+  - [Containers, Pretty Printing & Streaming Writers](#containers-pretty-printing--streaming-writers)
+- [API Reference Summary](#api-reference-summary)
+  - [Parsing Modes](#parsing-modes)
+  - [Supported Serde Types](#supported-serde-types)
+  - [Schema Annotations (`json_attr`)](#schema-annotations-json_attr)
+- [Benchmarks](#benchmarks)
+- [Development & Testing](#development--testing)
+- [License](#license)
+
+---
+
 ## Features
 
-- **Three Parsing Modes (`Mode`)**:
-  - `Mode.Strict` (default): Lazy zero-copy flat-tape parser with full RFC 8259 validation (UTF-8, escapes, UTF-16 surrogate pairs, strict numbers, depth limit, `line:col` errors).
-  - `Mode.Eager`: Strict validation + materialized owned arena & inline 64-bit scalars so `JsonDocument[Mode.Eager]` outlives the source buffer with O(1) zero-copy `as_str()`, `eager_items()`, and scalar loads.
-  - `Mode.Trusted`: Lazy zero-copy parser skipping parse-time validation for maximum throughput on trusted JSON inputs.
-- **Ergonomic Views + Fast Paths**:
-  - Safe navigation with missing-chain propagation: `doc["server"]["ports"][0]`, `doc["a"]["b"].is_missing()`, `doc.get("k")`, `"k" in doc`.
-  - Zero-overhead unchecked casts: `val[Kind.Integer]`, `val[Kind.Float]`, `val[Kind.Boolean]`, `val[Kind.Str]` (`StringSpan`), `val[Kind.String]`, `val[Kind.Object]`, `val[Kind.Array]`.
-  - Adaptive object lookup: inline scan with first-byte tag for objects with <= 8 keys (zero hash table allocation), automatically promoting to an open-addressing `KeyIndex` for O(1) lookups on larger objects.
-  - O(1) array indexing via contiguous fast path or flat slot table.
-  - Zero-copy memory-mapped file parsing (`parse_json_file`) and `comptime` parsing via `try_parse_json`.
-- **Bidirectional Reflection Serde + Zero-Tape Fast Path**:
-  - `doc.take[T]()` / `doc.try_take[T]()`: deserialize from a parsed tape into structs, fixed-width ints/floats, `Optional`, `List`, `Array`, `Tuple`, `Set`, `Dict`, `OneOf`, ad-hoc `Variant`, fieldless `__enum`, and untagged/internally/adjacently tagged `__union`.
-  - `from_json[T](src)` / `try_from_json[T](src)`: **zero-tape direct streaming deserializer** straight into `MaybeUninit[T]` for maximum throughput when deserializing directly into known Mojo types.
-  - `to_json(v)`, `to_json_pretty(v)`, `write_json(v, writer)`: SIMD-accelerated compact and pretty serialization.
-  - Zero-cost `@__annotation(json_attr....)`: `camel_case`, `kebab_case`, `snake_case`, `pascal_case`, `rename_all`, `rename`, `alias`, `default`, `default_init`, `skip`, `skip_if_empty`, `skip_if_none`, `deny_unknown_fields`, `flatten`, `tag`, `content`.
+### Flat-Tape Parser & Modes (`Mode`)
+- **`Mode.Strict` (default)**: Single-pass iterative flat-tape parser with full RFC 8259 validation — 16-byte SIMD ASCII fast-path RFC 3629 UTF-8 validation, strict number grammar, escape & UTF-16 surrogate pair decoding/validation, 512-level nesting depth limit, and cold-path 1-based `line:col` parse errors. Borrows the input buffer (`Span[Byte]` or `StringSpan`) with zero copies.
+- **`Mode.Eager`**: Strict RFC 8259 validation followed by single-pass materialization into an owned contiguous byte arena with inline 64-bit decoded scalars (`Int64`, `UInt64`, `Float64`). The resulting `JsonDocument[Mode.Eager]` has **no lifetime dependency on the source buffer** and guarantees O(1) zero-copy `as_str()`, `key_str()`, `eager_items()`, and direct scalar loads.
+- **`Mode.Trusted`**: Lazy zero-copy flat-tape parser that skips parse-time validation for maximum throughput (~1 GB/s) on trusted JSON payloads.
+
+### Ergonomic Zero-Copy Views & Fast Paths
+- **Compact 32-byte `Json` views**: `TrivialRegisterPassable` value handles with chained navigation (`doc["server"]["ports"][0]`), negative array indexing (`doc["items"][-1]`), and safe missing-chain propagation (`doc["missing"]["nested"][0].is_missing()`).
+- **Safe inspection & lookup**: `doc.get("k") -> Optional[Json]`, `doc.get(i) -> Optional[Json]`, `"k" in doc`, `len(doc)`, `val.kind() -> KindTag`, `val.is_kind(Kind.Object)`, `val.is_null()`, `val.is_missing()`, `Bool(val)`.
+- **Zero-overhead unchecked casts (`Kind`)**: `val[Kind.Null]`, `val[Kind.Boolean]`, `val[Kind.Integer]`, `val[Kind.Float]`, `val[Kind.String]`, `val[Kind.Str]` (`StringSpan`), `val[Kind.Array]` (`JsonArray`), and `val[Kind.Object]` (`JsonObject`).
+- **Adaptive object key lookup**: Objects with ≤ 8 keys use an inline scan with a cached first-byte `key_tag` (zero hash table allocation). Larger objects automatically promote into an open-addressing `KeyIndex` for O(1) lookups, handling escaped keys and last-write-wins duplicate keys.
+- **O(1) array indexing**: Scalar arrays use a `CONTIGUOUS` fast path (direct index arithmetic); nested arrays with > 8 elements build a flat `SLOTTED` index table.
+- **Zero-copy strings & streaming**: `string_span()` (zero-copy when unescaped in lazy modes, always `Some` in `Mode.Eager`), `as_str()` (guaranteed O(1) in `Mode.Eager`), and `write_string_to(writer)` for zero-allocation unescaping directly into any `Writer`.
+- **Zero-allocation iterators**: `for elem in arr`, `obj.keys()`, `obj.items()`, `obj.items_span()`, and `obj.eager_items()`.
+- **Direct view serialization**: `Json`, `JsonDocument`, `JsonFile`, `JsonObject`, and `JsonArray` all implement `Writable`, so `String(doc)` or `print(val)` emits compact RFC 8259 JSON directly.
+
+### Files & Compile-Time Parsing
+- **Zero-copy memory-mapped files**: `parse_json_file(path)` memory-maps JSON files via `mmap` and returns an owning `JsonFile[mode]`. In `Mode.Eager`, the file is unmapped immediately after materialization.
+- **Compile-time (`comptime`) parsing**: Parse embedded JSON literals at compile time with `try_parse_json[Mode.Eager]` and `materialize[...]().take()`.
+
+### Bidirectional Compile-Time Reflection Serde
+- **Zero-tape direct streaming deserializer**: `from_json[T](src)` / `try_from_json[T](src)` streams JSON directly into `MaybeUninit[T]` without allocating an intermediate tape or hash index (with automatic partial-initialization cleanup on error).
+- **Tape-based deserialization**: `doc.take[T]()` / `doc.try_take[T]()` extracts whole documents or subtrees into typed Mojo values after dynamic inspection.
+- **SIMD-accelerated serialization**: `to_json(v)`, `to_json_pretty(v, indent=2)`, `try_to_json(v)`, `write_json(v, writer)`, `write_json_pretty(v, writer, indent=2)`, and `write_json_string(bytes, writer)` using 16-byte SIMD string scanning and escaping.
+- **Rich type coverage**: Primitives (all signed/unsigned integer widths, floats, `Bool`, `String`, `StaticString`, `StringSpan`, `NoneType`), containers (`Optional`, `List`, `Array`, `Tuple`, `Set`, `Dict[String, V]`), fieldless `__enum`, untagged/internally tagged/adjacently tagged `__union`, reflectable `OneOf[*Ts]`, ad-hoc `Variant` extraction (`val.take[Int, String]()`), and arbitrary user `struct`s with zero boilerplate.
+- **Zero-cost schema annotations (`@__annotation(json_attr....)`)**: `camel_case`, `snake_case`, `kebab_case`, `pascal_case`, `screaming_snake_case`, `screaming_kebab_case`, `rename_all`, `rename`, `alias`, `default`, `default_init`, `skip`, `skip_if_none`, `skip_if_empty`, `deny_unknown_fields`, `flatten`, `tag`, and `content`.
+
+### Flexible Error Handling
+- Raising APIs (`parse_json`, `parse_json_file`, `from_json`, `take`) for ergonomic scripts and services.
+- Non-raising linear `Result[T, E]` APIs (`try_parse_json`, `try_from_json`, `try_take`, `try_to_json`) with `.is_ok()`, `.is_err()`, `.take()`, `.take_error()`, `.as_optional()`, `.or_else(default)`, `.unwrap_value()`, and `.unwrap_error()`.
+
+---
+
+## Installation
+
+### Requirements
+
+- [Pixi](https://pixi.sh) package manager
+- Mojo `1.3.*` (via the `https://prefix.dev/max-nightly` channel)
+- Supported platforms: `linux-64` and `osx-arm64` (Apple Silicon)
+
+### Option 1: Pixi Git Dependency (Recommended)
+
+`mojson` is configured with `pixi-build-mojo` and can be added directly from GitHub in your project's `pixi.toml`:
+
+```toml
+[workspace]
+channels = ["https://prefix.dev/max-nightly", "https://prefix.dev/conda-forge"]
+platforms = ["osx-arm64", "linux-64"]
+preview = ["pixi-build"]
+channel-priority = "disabled"
+
+[dependencies]
+mojo = "1.3.*"
+mojson = { git = "https://github.com/IbarraSamuel/mojson.git", branch = "main" }
+```
+
+Or in `pyproject.toml`:
+
+```toml
+[tool.pixi.workspace]
+channels = ["https://prefix.dev/max-nightly", "https://prefix.dev/conda-forge"]
+platforms = ["osx-arm64", "linux-64"]
+preview = ["pixi-build"]
+channel-priority = "disabled"
+
+[tool.pixi.dependencies]
+mojo = "1.3.*"
+mojson = { git = "https://github.com/IbarraSamuel/mojson.git", branch = "main" }
+```
+
+Then install and run:
+
+```bash
+pixi install
+pixi run mojo run your_app.mojo
+```
+
+### Option 2: Local Path Dependency
+
+For local development alongside a checkout of `mojson`:
+
+```toml
+[dependencies]
+mojson = { path = "../mojson" }
+```
+
+### Option 3: Precompile `.mojoc` Manually
+
+Clone the repository, precompile the package, and pass `-I` to `mojo`:
+
+```bash
+git clone https://github.com/IbarraSamuel/mojson.git
+cd mojson
+pixi run precompile
+# Produces package/mojson.mojoc
+
+mojo run -I /path/to/mojson/package your_app.mojo
+```
+
+---
 
 ## Quickstart
 
 ```mojo
-from mojson import Kind, Mode, from_json, json_attr, parse_json, to_json
+from mojson import Kind, from_json, json_attr, parse_json, to_json
+
 
 @__annotation(json_attr.camel_case)
 @fieldwise_init
@@ -33,6 +151,7 @@ struct User(Copyable, Movable):
     @__annotation(json_attr.skip_if_none)
     var email: Optional[String]
 
+
 def main() raises:
     # 1. Dynamic zero-copy view
     var doc = parse_json('{"userId":1,"displayName":"Alice","roles":["admin"]}')
@@ -41,13 +160,408 @@ def main() raises:
     # 2. Fast zero-tape struct deserialization
     var user = from_json[User]('{"userId":1,"displayName":"Alice"}')
 
-    # 3. SIMD serialization
-    print(to_json(user))
+    # 3. SIMD-accelerated serialization (omits `email` since it is None)
+    print(to_json(user))  # {"userId":1,"displayName":"Alice"}
 ```
 
-## Running Tests & Benchmarks
+---
+
+## Examples
+
+### Parsing Modes & Ownership
+
+Choose `Mode.Strict` (default) for validated zero-copy views, `Mode.Trusted` for maximum throughput on trusted input, or `Mode.Eager` when the parsed document must outlive the source buffer or when you want O(1) unescaped string views and pre-decoded 64-bit numbers.
+
+```mojo
+from mojson import JsonDocument, Kind, Mode, parse_json
+
+
+def load_owned(var raw: String) raises -> JsonDocument[Mode.Eager]:
+    var doc = parse_json[Mode.Eager](raw)
+    _ = raw^  # Source buffer is dropped; `doc` owns its materialized arena
+    return doc^
+
+
+def main() raises:
+    var raw = '{"msg":"hello\\nworld","count":42}'
+
+    # Strict lazy zero-copy (default)
+    var strict_doc = parse_json(raw)
+    print(strict_doc["msg"][Kind.String])  # Decodes escapes on demand
+
+    # Trusted lazy zero-copy (skips validation for peak throughput)
+    var trusted_doc = parse_json[Mode.Trusted](raw)
+    print(trusted_doc["count"][Kind.Integer])
+
+    # Eager owned document (outlives source buffer, guaranteed O(1) as_str())
+    var eager_doc = load_owned(String(raw))
+    print(eager_doc["msg"].as_str())  # "hello\nworld" (zero-copy StringSpan)
+    print(String(eager_doc))          # Re-serializes to compact JSON
+```
+
+### Dynamic Views, Fast Casts & Iterators
+
+Missing keys and out-of-bounds indices propagate safely as `KindTag.Missing` instead of raising, so deep optional lookups never require nested `try` blocks.
+
+```mojo
+from mojson import Kind, KindTag, Mode, parse_json
+
+
+def main() raises:
+    var src = '{"server":{"host":"127.0.0.1","ports":[80,443]},"msg":"hi\\nthere"}'
+    var doc = parse_json[Mode.Eager](src)
+
+    # Chained lookup + negative array indexing
+    print(doc["server"]["host"][Kind.Str])      # 127.0.0.1
+    print(doc["server"]["ports"][-1][Kind.Integer])  # 443
+
+    # Missing-chain propagation
+    var missing = doc["does"]["not"]["exist"][0]
+    print(missing.is_missing(), missing.kind() == KindTag.Missing)  # True True
+
+    # Safe `get` and membership test
+    if "server" in doc:
+        if case .Some(ports) = doc["server"].get("ports"):
+            print("Port count:", len(ports))
+
+    # Typed container views & zero-allocation iteration
+    var arr = doc["server"]["ports"][Kind.Array]
+    for port in arr:
+        print(port[Kind.Integer])
+
+    var obj = doc["server"][Kind.Object]
+    for key, val in obj.eager_items():  # Zero-alloc (StringSpan, Json) in Mode.Eager
+        print(key, "=", val)
+
+    # Stream unescaped strings directly into any Writer without heap allocation
+    var buf = String()
+    doc["msg"].write_string_to(buf)
+    print(buf)
+```
+
+### Memory-Mapped File Parsing
+
+Parse JSON files directly from disk with zero intermediate file read copies:
+
+```mojo
+from mojson import Kind, Mode, parse_json_file
+
+
+def main() raises:
+    # Lazy zero-copy mmap (mapping stays alive inside `JsonFile` until drop)
+    var f_strict = parse_json_file("config.json")
+    print(f_strict["name"][Kind.Str])
+
+    # Eager mmap (materializes into owned arena and immediately unmaps the file)
+    var f_eager = parse_json_file[Mode.Eager]("config.json")
+    print(f_eager["name"].as_str())
+```
+
+### Compile-Time (`comptime`) JSON Parsing
+
+Parse embedded configuration or schema JSON at compile time using `try_parse_json[Mode.Eager]`:
+
+```mojo
+from mojson import Kind, Mode, try_parse_json
+
+
+def main() raises:
+    comptime EMBEDDED = '{"service":"mojson","workers":8}'
+    comptime PARSED = try_parse_json[Mode.Eager](EMBEDDED)
+
+    var doc = materialize[PARSED]().take()
+    print(doc["service"].as_str(), doc["workers"][Kind.Integer])
+```
+
+### Non-Raising Error Handling (`Result`)
+
+All `try_*` functions return a linear `Result[T, Error]` that must be explicitly consumed (`.take()`, `.take_error()`, `.as_optional()`, `.or_else(...)`):
+
+```mojo
+from mojson import try_from_json, try_parse_json
+
+
+@fieldwise_init
+struct Point(Copyable, Movable):
+    var x: Int
+    var y: Int
+
+
+def main() raises:
+    # Parse errors include 1-based line:col locations
+    var bad_parse = try_parse_json('{\n  "ok": 1,\n  "bad": tru\n}')
+    if bad_parse.is_err():
+        print(bad_parse^.take_error())  # JSON parse error at 3:10: ...
+    else:
+        bad_parse^.forget()
+
+    # Fallback default on deserialization failure
+    var pt = try_from_json[Point]('{"x": 1}').or_else(Point(0, 0))
+    print(pt.x, pt.y)  # 0 0
+```
+
+### Struct Serde & Schema Annotations
+
+Attach zero-cost compile-time metadata with `@__annotation(json_attr....)` to customize field casing, defaults, aliases, unknown-field validation, conditional skipping, and flattening:
+
+```mojo
+from std.collections import Dict
+
+from mojson import from_json, json_attr, parse_json, to_json
+
+
+@__annotation(json_attr.camel_case, json_attr.deny_unknown_fields)
+@fieldwise_init
+struct BrandRecord(Copyable, Movable):
+    @__annotation(json_attr.default_init)
+    var brand_id: Int64
+
+    @__annotation(json_attr.alias("code"))
+    var serial_number: Int64
+
+    var display_name: String
+
+    @__annotation(json_attr.default(True))
+    var is_active: Bool
+
+    @__annotation(json_attr.skip_if_none)
+    var notes: Optional[String]
+
+    @__annotation(json_attr.skip_if_empty)
+    var tags: List[String]
+
+    @__annotation(json_attr.skip, json_attr.default(0))
+    var internal_cache: Int
+
+
+@fieldwise_init
+struct Meta(Copyable, Movable):
+    var version: Int
+    var region: String
+
+
+@fieldwise_init
+struct Envelope(Copyable, Movable):
+    var id: Int64
+
+    @__annotation(json_attr.flatten)
+    var meta: Meta
+
+    @__annotation(json_attr.flatten)
+    var extra: Dict[String, Int]
+
+
+def main() raises:
+    var raw = '{"code":1001,"displayName":"Optic","tags":[]}'
+
+    # Zero-tape direct deserialization
+    var rec = from_json[BrandRecord](raw)
+    # Tape-based extraction produces the exact same struct
+    var rec2 = parse_json(raw).take[BrandRecord]()
+
+    # `notes` (None), `tags` (empty), and `internal_cache` (skip) are omitted
+    print(to_json(rec))
+    # {"brandId":0,"serialNumber":1001,"displayName":"Optic","isActive":true}
+
+    # Flattened nested struct + catch-all Dict for extra keys
+    var env = from_json[Envelope](
+        '{"id":42,"version":2,"region":"us-east","retries":3,"timeout":500}'
+    )
+    print(env.meta.region, env.extra["retries"])  # us-east 3
+```
+
+### Enums, Unions, `OneOf` & Ad-Hoc `Variant`
+
+`mojson` supports fieldless `__enum`, untagged/internally tagged/adjacently tagged `__union`, `OneOf[*Ts]` struct fields, and ad-hoc `Variant` extraction from `Json` views:
+
+```mojo
+from mojson import OneOf, from_json, json_attr, parse_json, to_json
+
+
+@__annotation(json_attr.kebab_case)
+__enum Role(Copyable, Equatable, Movable, Writable):
+    case super_admin
+    case store_staff
+
+
+@fieldwise_init
+struct TcpEndpoint(Copyable, Movable):
+    var host: String
+    var port: Int
+
+
+@fieldwise_init
+struct UnixEndpoint(Copyable, Movable):
+    var socket: String
+
+
+# Adjacently tagged union: {"kind":"ping"} or {"kind":"connect","payload":{...}}
+@__annotation(json_attr.tag("kind"), json_attr.content("payload"))
+__union TaggedEvent(Copyable, Movable):
+    case ping()
+    case connect(TcpEndpoint)
+
+
+# Internally tagged union: {"type":"tcp","host":"...","port":80}
+@__annotation(json_attr.tag("type"))
+__union InternalEndpoint(Copyable, Movable):
+    case tcp(TcpEndpoint)
+    case unix(UnixEndpoint)
+
+
+# Untagged union: matches first compatible variant
+__union UntaggedTarget(Copyable, Movable):
+    case tcp(TcpEndpoint)
+    case unix(UnixEndpoint)
+
+
+@fieldwise_init
+struct PolyConfig(Movable):
+    var role: Role
+    var listen: OneOf[Int, String]
+    var targets: List[UntaggedTarget]
+
+
+def main() raises:
+    var cfg = from_json[PolyConfig](
+        '{"role":"super-admin","listen":8080,"targets":[{"host":"10.0.0.1","port":9000},{"socket":"/tmp/app.sock"}]}'
+    )
+    if cfg.listen.isa[Int]():
+        print("Listening on port", cfg.listen[Int])
+
+    var ev = from_json[TaggedEvent](
+        '{"kind":"connect","payload":{"host":"localhost","port":5432}}'
+    )
+    print(to_json(ev))
+
+    var ie = from_json[InternalEndpoint]('{"type":"unix","socket":"/run/s.sock"}')
+    print(to_json(ie))
+
+    # Ad-hoc multi-type extraction into std.utils.Variant
+    var doc = parse_json('{"v":"hello"}')
+    var v = doc["v"].take[Int, String]()
+    if v.isa[String]():
+        print(v[String])
+```
+
+### Containers, Pretty Printing & Streaming Writers
+
+```mojo
+from std.collections import Array, Dict, Set
+
+from mojson import from_json, to_json, to_json_pretty, write_json, write_json_pretty
+
+
+def main() raises:
+    var arr = from_json[Array[Int, 3]]("[10, 20, 30]")
+    var tup = from_json[Tuple[String, Int, Bool]]('["ok", 7, true]')
+    var ids = from_json[Set[Int]]("[1, 2, 2, 3]")
+    var scores = from_json[Dict[String, Int]]('{"alice":95,"bob":87}')
+
+    print(to_json(arr))                    # [10,20,30]
+    print(to_json(tup))                    # ["ok",7,true]
+    print(len(ids))                        # 3
+    print(to_json_pretty(scores, indent=2))
+
+    # Stream directly into any `Writer`
+    var out = String()
+    write_json(scores, out)
+    write_json_pretty(arr, out, indent=4)
+```
+
+---
+
+## API Reference Summary
+
+### Parsing Modes
+
+| Mode | Validation | Source Lifetime | Zero-Copy `StringSpan` | Scalar Storage | Best For |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| `Mode.Strict` *(default)* | Full RFC 8259 + UTF-8 | Borrows input buffer | Unescaped strings (`string_span()` / `Kind.Str`) | Decoded lazily | General-purpose zero-copy parsing |
+| `Mode.Eager` | Full RFC 8259 + UTF-8 | **Owned** (outlives source) | **All strings** (`as_str()` / `eager_items()`) | Inline 64-bit (`Int64`/`UInt64`/`Float64`) | Cached documents, `comptime`, repeated lookups |
+| `Mode.Trusted` | Skipped at parse time | Borrows input buffer | Unescaped strings (`string_span()` / `Kind.Str`) | Decoded lazily | Peak throughput on trusted/internal JSON |
+
+### Supported Serde Types
+
+| Category | Supported Mojo Types |
+| :--- | :--- |
+| **Primitives** | `Bool`, `Int`, `Int64`, `Int32`, `Int16`, `Int8`, `UInt`, `UInt64`, `UInt32`, `UInt16`, `UInt8`, `Float64`, `Float32`, `String`, `StaticString` *(ser)*, `StringSpan` *(ser & `take`)*, `NoneType` |
+| **Containers** | `Optional[T]`, `List[T]`, `Array[T, N]`, `Tuple[...]`, `Set[T]`, `Dict[String, V]` |
+| **Sum / Polymorphic** | Fieldless `__enum`, `__union` (untagged, internally tagged, adjacently tagged), `OneOf[*Ts]`, ad-hoc `val.take[A, B, ...]()` → `Variant[A, B, ...]` |
+| **User Structs** | Any `struct` via compile-time reflection (no custom traits or boilerplate needed) |
+
+### Schema Annotations (`json_attr`)
+
+| Annotation | Applies To | Description |
+| :--- | :--- | :--- |
+| `json_attr.camel_case`, `snake_case`, `kebab_case`, `pascal_case`, `screaming_snake_case`, `screaming_kebab_case` | `struct`, `__enum`, `__union` | Rename all struct fields or enum/union case names at compile time |
+| `json_attr.rename_all(CaseStyle.xxx)` | `struct`, `__enum`, `__union` | Explicit case style conversion |
+| `json_attr.rename("name")` | Field | Override the JSON key name for a single field |
+| `json_attr.alias("alt")` | Field | Accept an alternate JSON key during deserialization (repeatable) |
+| `json_attr.default(val)` | Field | Use `val` when the field is absent in JSON (supports strings, bools, numeric conversions, enums, copyable values) |
+| `json_attr.default_init` | Field | Default-initialize a `Defaultable` field when absent in JSON |
+| `json_attr.skip` | Field | Omit during serialization; initialize via default/default_init on deserialization |
+| `json_attr.skip_if_none` | Field (`Optional[T]`) | Omit field during serialization when `None` |
+| `json_attr.skip_if_empty` | Field (`String`, `Optional`, `List`, `Dict`, `Set`) | Omit field during serialization when empty or `None` |
+| `json_attr.deny_unknown_fields` | `struct` | Reject JSON objects containing unexpected keys |
+| `json_attr.flatten` | Field (`struct` or `Dict[String, V]`) | Inline nested struct fields or capture unknown keys into a `Dict` |
+| `json_attr.tag("key")` | `__union` | Use internally tagged representation (`{"key": "case", ...}`) |
+| `json_attr.content("key")` | `__union` (with `tag`) | Use adjacently tagged representation (`{"tag": "case", "key": payload}`) |
+
+---
+
+## Benchmarks
+
+Throughput measured with `pixi run bench` (`tests/bench_json.mojo`) on an array of **5,000 JSON objects** (**412,781 bytes**, averaged over 20 iterations) on **Apple M1** with **Mojo 1.3.0 nightly**:
+
+| Benchmark | Throughput |
+| :--- | ---: |
+| `parse_json[Mode.Trusted]` (lazy flat-tape) | **~950 – 1,010 MB/s** |
+| `parse_json[Mode.Strict]` (validated flat-tape) | **~860 – 915 MB/s** |
+| `parse_json[Mode.Eager]` (validate + materialize arena & scalars) | **~575 – 590 MB/s** |
+| `from_json[List[BenchItem]]` (zero-tape direct streaming) | **~465 – 485 MB/s** |
+| `parse_json[Strict]` + `take[List[BenchItem]]` (tape + reflection) | **~460 – 480 MB/s** |
+| `to_json(List[BenchItem])` (SIMD reflection serializer) | **~220 MB/s** |
+
+Run the benchmark suite on your own hardware:
 
 ```bash
-pixi run tests
 pixi run bench
 ```
+
+### Why It's Fast
+
+- **32-byte flat-tape `Node`s**: Contiguous cache-friendly memory layout with intrusive `first_child`/`last_child`/`next_sibling` links and no per-node heap allocations.
+- **16-byte SIMD hot loops**: Vectorized whitespace skipping, ASCII UTF-8 validation, string scanning, and JSON string escaping.
+- **Zero-allocation small-object lookups**: Objects with ≤ 8 keys skip hash table allocation entirely using an inline scan accelerated by a cached first-byte `key_tag`.
+- **O(1) array indexing**: Scalar arrays use direct arithmetic (`CONTIGUOUS`); larger nested arrays use a flat slot index (`SLOTTED`).
+- **Zero-tape `from_json[T]`**: Streams directly into `MaybeUninit[T]` in a single pass with compile-time reflection unrolling.
+
+---
+
+## Development & Testing
+
+```bash
+# Run all test suites (parsing, views, serde)
+pixi run tests
+
+# Run individual test suites
+pixi run test-parsing
+pixi run test-views
+pixi run test-serde
+
+# Run throughput benchmarks
+pixi run bench
+
+# Precompile package/mojson.mojoc
+pixi run precompile
+
+# Format Mojo sources and tests
+pixi run format
+```
+
+---
+
+## License
+
+MIT License — see [LICENSE](LICENSE) for details.
