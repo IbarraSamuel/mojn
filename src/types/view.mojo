@@ -859,7 +859,7 @@ struct Json[
             T
         ]() and not _struct_has_flattened_dict[T]():
             for child in self:
-                if case .Some(kspan) = child.key_span():
+                if case .some(kspan) = child.key_span():
                     if not _struct_claims_key_bytes[T](kspan.as_bytes()):
                         raise _format_leaf_error[Self.mode](
                             self.doc_ptr,
@@ -1094,7 +1094,7 @@ struct Json[
             var s = self._take_string()
             return rebind_var[T](s^)
         elif T == StringSpan[Self.origin]:
-            guard case .Some(sp) = self.string_span() else:
+            guard case .some(sp) = self.string_span() else:
                 raise _format_leaf_error[Self.mode](
                     self.doc_ptr,
                     self.nodes_ptr,
@@ -1312,7 +1312,7 @@ struct Json[
             comptime tag_opt = _union_tag[T]()
             comptime content_opt = _union_content[T]()
 
-            comptime if case .Some(tag_key) = tag_opt:
+            comptime if case .some(tag_key) = tag_opt:
                 if (
                     self.node_idx == NO_NODE
                     or self._node().kind != NodeKind.Object
@@ -1341,7 +1341,7 @@ struct Json[
                                     rebind_var[CaseM](empty^)
                                 )
                             )
-                        elif case .Some(content_key) = content_opt:
+                        elif case .some(content_key) = content_opt:
                             var cview = self[materialize[content_key]()]
                             comptime if elem_ts.length == 1:
                                 comptime P = downcast[

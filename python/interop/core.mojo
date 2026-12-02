@@ -263,7 +263,7 @@ struct _InputBytes(Movable):
                 .unsafe_origin_cast[ImmUntrackedOrigin](),
                 length=len(self.owned),
             )
-        if case .Some(p) = self.ptr:
+        if case .some(p) = self.ptr:
             return Span[Byte, ImmUntrackedOrigin](
                 unsafe_ptr=p, length=self.length
             )
@@ -278,7 +278,7 @@ def _extract_input_bytes(obj: PythonObject) raises -> _InputBytes:
 
     if cache[].is_instance(obj._obj_ptr, cache[].str_type._obj_ptr) > 0:
         var opt_span = cpython.PyUnicode_AsUTF8AndSize(obj._obj_ptr)
-        if case .Some(span) = opt_span:
+        if case .some(span) = opt_span:
             var bytes = span.as_bytes()
             out.ptr = bytes.unsafe_ptr().unsafe_origin_cast[
                 ImmUntrackedOrigin
@@ -293,7 +293,7 @@ def _extract_input_bytes(obj: PythonObject) raises -> _InputBytes:
         if sz < 0:
             return out^
         var opt_ptr = cache[].bytes_as_string(obj._obj_ptr)
-        if case .Some(p) = opt_ptr:
+        if case .some(p) = opt_ptr:
             out.ptr = p
             out.length = sz
             out.ok = True
@@ -309,7 +309,7 @@ def _extract_input_bytes(obj: PythonObject) raises -> _InputBytes:
             return out^
         if sz > 0:
             var opt_ptr = cache[].bytearray_as_string(obj._obj_ptr)
-            if case .Some(p) = opt_ptr:
+            if case .some(p) = opt_ptr:
                 out.owned.reserve(sz)
                 out.owned.resize(unsafe_uninit_length=sz)
                 unsafe_memcpy(dest=out.owned.unsafe_ptr(), src=p, count=sz)
@@ -698,7 +698,7 @@ struct NativeDocument(Movable, Writable):
         if node.kind != NodeKind.Object:
             return _raise_type_error("JSON value is not an object")
         var opt_span = cpython.PyUnicode_AsUTF8AndSize(key_obj._obj_ptr)
-        guard case .Some(span) = opt_span else:
+        guard case .some(span) = opt_span else:
             return PythonObject(from_owned=PyObjectPtr())
         var key_bytes = span.as_bytes()
         var arena_ptr = (
@@ -763,7 +763,7 @@ struct NativeDocument(Movable, Writable):
         if start_idx < 0 or start_idx >= len(self_ptr[].doc.nodes):
             return _raise_index_error("Node index out of range")
         var opt_span = cpython.PyUnicode_AsUTF8AndSize(pointer_obj._obj_ptr)
-        guard case .Some(ptr_span) = opt_span else:
+        guard case .some(ptr_span) = opt_span else:
             return PythonObject(from_owned=PyObjectPtr())
 
         var raw = ptr_span.as_bytes()
@@ -1084,7 +1084,7 @@ def py_load_file(
             return _raise_os_error(err_msg)
         return _raise_decode_error(err_msg)
 
-    guard case .Some(ref mf) = mapped_opt else:
+    guard case .some(ref mf) = mapped_opt else:
         return _raise_os_error("Failed to map JSON file")
 
     var raw = mf.bytes()
@@ -1541,7 +1541,7 @@ def _write_py_json[
         or cache[].is_instance(val_ptr, cache[].str_type._obj_ptr) > 0
     ):
         var opt_span = cpython.PyUnicode_AsUTF8AndSize(val_ptr)
-        guard case .Some(span) = opt_span else:
+        guard case .some(span) = opt_span else:
             raise Error("PYERR")
         _put_str[ensure_ascii](span.as_bytes(), jb)
         return
@@ -1559,7 +1559,7 @@ def _write_py_json[
             raise Error("PYERR")
         var str_obj = PythonObject(from_owned=str_ptr)
         var opt_span = cpython.PyUnicode_AsUTF8AndSize(str_obj._obj_ptr)
-        guard case .Some(span) = opt_span else:
+        guard case .some(span) = opt_span else:
             raise Error("PYERR")
         var b = span.as_bytes()
         jb.put_bytes(b.unsafe_ptr(), len(b))
@@ -1615,7 +1615,7 @@ def _write_py_json[
                 if cache[].is_instance(k_ptr, cache[].str_type._obj_ptr) <= 0:
                     raise Error("TYPE:JSON object keys must be strings")
                 var opt_span = cpython.PyUnicode_AsUTF8AndSize(k_ptr)
-                guard case .Some(span) = opt_span else:
+                guard case .some(span) = opt_span else:
                     raise Error("PYERR")
                 keys.append(String(span))
                 vals.append(v_ptr)
@@ -1654,7 +1654,7 @@ def _write_py_json[
                 if cache[].is_instance(k_ptr, cache[].str_type._obj_ptr) <= 0:
                     raise Error("TYPE:JSON object keys must be strings")
                 var opt_span = cpython.PyUnicode_AsUTF8AndSize(k_ptr)
-                guard case .Some(span) = opt_span else:
+                guard case .some(span) = opt_span else:
                     raise Error("PYERR")
                 if not first:
                     jb.put_byte(Byte(ord(",")))
@@ -1761,7 +1761,7 @@ def _write_py_json[
             ):
                 raise Error("TYPE:JSON object keys must be strings")
             var opt_span = cpython.PyUnicode_AsUTF8AndSize(k_obj._obj_ptr)
-            guard case .Some(span) = opt_span else:
+            guard case .some(span) = opt_span else:
                 raise Error("PYERR")
             keys.append(String(span))
             vals.append(v_obj^)

@@ -850,8 +850,8 @@ def _write_json_buf[
                     uv._unsafe_get_enum_payload[ci]()
                 )
 
-                comptime if case .Some(tag_key) = tag_opt:
-                    comptime if case .Some(content_key) = content_opt:
+                comptime if case .some(tag_key) = tag_opt:
+                    comptime if case .some(content_key) = content_opt:
                         # Adjacently tagged: {"type": "case", "data": payload}
                         jb.put_byte(Byte(ord("{")))
                         comptime if pretty:

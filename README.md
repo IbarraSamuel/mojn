@@ -223,7 +223,7 @@ def main() raises:
 
     # Safe `get` and membership test
     if "server" in doc:
-        if case .Some(ports) = doc["server"].get("ports"):
+        if case .some(ports) = doc["server"].get("ports"):
             print("Port count:", len(ports))
 
     # Typed container views & zero-allocation iteration

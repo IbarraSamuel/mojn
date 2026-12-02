@@ -41,7 +41,7 @@ def test_navigation_and_missing_chains() raises:
     assert_equal(doc["missing"].kind(), KindTag.Missing)
 
     # Safe `get`
-    if case .Some(p) = doc["server"].get("ports"):
+    if case .some(p) = doc["server"].get("ports"):
         assert_equal(len(p), 2)
     else:
         assert_true(False)
