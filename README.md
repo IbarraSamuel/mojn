@@ -2,10 +2,10 @@
 
 Fast, RFC 8259 compliant flat-tape JSON parser, zero-copy views, and compile-time reflection serde library for Mojo.
 
-- **RFC 8259 & RFC 3629 UTF-8 compliant** with 16-byte SIMD scanning and `line:col` diagnostics
-- **Zero-copy views & adaptive lookups** backed by a cache-friendly 32-byte flat tape
+- **RFC 8259 & RFC 3629 UTF-8 compliant** with 64-byte SIMD Stage-1 indexing, fused Keiser-Lemire UTF-8 validation, and `line:col` diagnostics
+- **Zero-copy views, On-Demand cursor & RFC 6901 JSON Pointer** (`open_cursor`, `CursorParser`, `query_pointer`, plus reusable `JsonParser` and 64B-padded `PaddedJson`)
 - **Zero-boilerplate bidirectional serde** via Mojo compile-time reflection and `@__annotation(json_attr....)`
-- **Zero-tape direct streaming deserializer** (`from_json[T]`) straight into `MaybeUninit[T]`
+- **Zero-tape direct streaming deserializer** (`from_json[T]`) straight into `MaybeUninit[T]` with borrowed `StringSpan` fields and compile-time key matching
 - **Memory-mapped files & `comptime` parsing** out of the box
 
 ---
@@ -30,6 +30,7 @@ Fast, RFC 8259 compliant flat-tape JSON parser, zero-copy views, and compile-tim
   - [Schema Annotations (`json_attr`)](#schema-annotations-json_attr)
 - [Benchmarks](#benchmarks)
 - [Development & Testing](#development--testing)
+- [Credits & Acknowledgments](#credits--acknowledgments)
 - [License](#license)
 
 ---
@@ -512,18 +513,22 @@ def main() raises:
 
 ## Benchmarks
 
-Throughput measured with `pixi run bench` (`tests/bench_json.mojo`) on an array of **5,000 JSON objects** (**412,781 bytes**, averaged over 20 iterations) on **Apple M1** with **Mojo 1.3.0 nightly**:
+Single-core throughput measured on **Apple M1** with **Mojo 1.3.0 nightly** (`mojo build -O3`, see [comparisson.md](comparisson.md) for the full cross-language benchmark suite vs. `yyjson`, `simdjson`, `Glaze`, `sonic-rs`, `EmberJson`, `serde_json`, and Python):
 
 | Benchmark | Throughput |
 | :--- | ---: |
-| `parse_json[Mode.Trusted]` (lazy flat-tape) | **~950 – 1,010 MB/s** |
-| `parse_json[Mode.Strict]` (validated flat-tape) | **~860 – 915 MB/s** |
-| `parse_json[Mode.Eager]` (validate + materialize arena & scalars) | **~575 – 590 MB/s** |
-| `from_json[List[BenchItem]]` (zero-tape direct streaming) | **~465 – 485 MB/s** |
-| `parse_json[Strict]` + `take[List[BenchItem]]` (tape + reflection) | **~460 – 480 MB/s** |
-| `to_json(List[BenchItem])` (SIMD reflection serializer) | **~220 MB/s** |
+| `to_json(List[BenchItem])` (direct-to-`String` SIMD reflection serializer) | **2,750 – 2,850 MB/s** |
+| `to_json(List[WideItem])` (16-field struct serializer) | **2,530 – 2,740 MB/s** |
+| `doc.to_json()` (`twitter.json`, iterative DOM write) | **3,260 – 3,300 MB/s** (`Strict`) / **2,460 – 2,510 MB/s** (`Eager`) |
+| `from_json[List[BenchItem]]` (zero-tape direct reflection, in-order / reversed) | **1,260 – 1,280 MB/s** / **1,135 – 1,165 MB/s** |
+| `from_json[List[WideItemBorrowed]]` (zero-copy `StringSpan` struct fields) | **1,590 – 1,605 MB/s** |
+| `query_pointer` / `CursorParser` (`twitter.json` RFC 6901 pointer) | **3,200 – 3,290 MB/s** (`Strict`) / **3,920 – 4,050 MB/s** (`Trusted`) |
+| `open_cursor` / `CursorParser` (`twitter.json` sparse query) | **2,860 – 2,915 MB/s** (`Strict`) / **3,480 – 3,820 MB/s** (`Trusted`) |
+| `JsonParser.parse_padded[index_keys=False]` (`citm_catalog.json`) | **2,530 – 2,580 MB/s** (`Strict`) / **2,325 – 2,370 MB/s** (`Eager`) |
+| `JsonParser.parse_padded[index_keys=False]` (`twitter.json`) | **1,980 – 2,100 MB/s** (`Strict`) / **2,620 – 2,660 MB/s** (`Trusted`) |
+| `dom_read` (`wide_struct`, `Mode.Eager` + `KeyIndex`) | **23,600 – 24,300 MB/s** |
 
-Run the benchmark suite on your own hardware:
+Run the built-in benchmark suite on your own hardware:
 
 ```bash
 pixi run bench
@@ -531,11 +536,11 @@ pixi run bench
 
 ### Why It's Fast
 
-- **32-byte flat-tape `Node`s**: Contiguous cache-friendly memory layout with intrusive `first_child`/`last_child`/`next_sibling` links and no per-node heap allocations.
-- **16-byte SIMD hot loops**: Vectorized whitespace skipping, ASCII UTF-8 validation, string scanning, and JSON string escaping.
-- **Zero-allocation small-object lookups**: Objects with ≤ 8 keys skip hash table allocation entirely using an inline scan accelerated by a cached first-byte `key_tag`.
-- **O(1) array indexing**: Scalar arrays use direct arithmetic (`CONTIGUOUS`); larger nested arrays use a flat slot index (`SLOTTED`).
-- **Zero-tape `from_json[T]`**: Streams directly into `MaybeUninit[T]` in a single pass with compile-time reflection unrolling.
+- **64-byte SIMD Stage-1 indexer + fused Keiser-Lemire UTF-8**: Classifies structural tokens, quotes, escapes (`pmull64`/`pclmulqdq`), control chars, and UTF-8 in a single 64-byte NEON/AVX2 pass.
+- **On-Demand `JsonCursor` & RFC 6901 `query_pointer`**: Navigates Stage-1 token indices directly with O(tokens) bracket-depth fast-skipping and zero tape allocation (`CursorParser` reuses Stage-1 buffers for zero steady-state allocations).
+- **32-byte flat-tape `Node`s + opt-in `index_keys`**: Contiguous cache-friendly layout with adaptive O(1) `KeyIndex` lookups (`index_keys=True`, default) or maximum-throughput unindexed parsing (`index_keys=False`) and reusable `JsonParser` / 64B-padded `PaddedJson`.
+- **Glaze-style zero-tape `from_json[T]`**: Compile-time unrolled speculative `"key":` word-compare fast path, compile-time first-byte LUT / `UInt16` perfect-hash out-of-order dispatch, single-pass fused SIMD string unescaping, Eisel-Lemire fast floats, and zero-copy borrowed `StringSpan` struct fields.
+- **Direct-to-`String` SIMD `to_json`**: Writes straight into the destination `String` buffer with compile-time pre-quoted keys, speculative 16-byte SIMD copy-while-escaping with a 256-entry escape LUT, division-free 8-digit integer formatting, and native `UInt128` Dragonbox floats.
 
 ---
 
@@ -562,6 +567,22 @@ pixi run format
 
 ---
 
+## Credits & Acknowledgments
+
+`mojson` builds on published algorithms and techniques pioneered by the high-performance JSON and parsing community:
+
+- **[simdjson](https://github.com/simdjson/simdjson) & [simdutf](https://github.com/simdutf/simdutf)** *(Geoff Langdale, Daniel Lemire, John Keiser — Apache-2.0)*: 64-byte SIMD Stage-1 structural indexing, odd-backslash parity escape masking, carryless-multiply (`pmull64`/`pclmulqdq`) quote-interior masking, vectorized Keiser-Lemire UTF-8 validation, On-Demand cursor architecture, and 64-byte SIMD padding.
+- **[fast_float](https://github.com/fastfloat/fast_float)** *(Daniel Lemire, Michael Eisel, Noble Mushtak — Apache-2.0 / MIT / BSL-1.0)* & **William D. Clinger** *(PLDI 1990)*: Clinger fast path, Eisel-Lemire + Mushtak-Lemire 128-bit truncated power-of-5 binary64 parsing, and SWAR 4/8-digit decimal parsing *(Johnny Lee & Daniel Lemire)*.
+- **[Dragonbox](https://github.com/jk-jeon/dragonbox)** *(Junekey Jeon — Apache-2.0 / BSL-1.0)*: Shortest round-trip binary64-to-decimal float conversion and branchless trailing-zero removal.
+- **[EmberJson](https://github.com/bgreni/EmberJson)** *(Brian Grenier — Apache-2.0)*: Mojo ARM64 NEON / x86-64 AVX2 LLVM intrinsic feature-gating and `__is_run_in_comptime_interpreter` guard patterns.
+- **[Glaze](https://github.com/stephenberry/glaze)** *(Stephen Berry — MIT)*: Compile-time pre-quoted `"key":` direct-matching struct deserialization, compile-time out-of-order key dispatch, single-pass fused SIMD string unescaping, and direct-to-`String` unchecked serialization.
+- **[sonic-rs](https://github.com/cloudwego/sonic-rs)** *(ByteDance / CloudWeGo — Apache-2.0)*: Speculative 16-byte SIMD copy-while-escaping with a 256-entry escape LUT.
+- **[yyjson](https://github.com/ibireme/yyjson)** *(YaoYuan — MIT)*, **James Anhalt** *(`jeaiii`)*, & **Andrei Alexandrescu**: Two-digit lookup table (`00..99`) integer formatting, division-free multiply-shift 8-digit splitting, and 64-byte SIMD input padding.
+
+See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for detailed file-by-file attributions and license notices.
+
+---
+
 ## License
 
-MIT License — see [LICENSE](LICENSE) for details.
+MIT License — see [LICENSE](LICENSE) and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for details.
