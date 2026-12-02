@@ -16,8 +16,7 @@ permissions:
 
 jobs:
   verify-version:
-    name: Verify tag matches pyproject.toml
-    if: startsWith(github.ref, 'refs/tags/v')
+    name: Verify version metadata
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -29,27 +28,34 @@ jobs:
           import tomllib
           from pathlib import Path
 
-          tag = os.environ["GITHUB_REF_NAME"]
-          expected = tag.removeprefix("v")
           data = tomllib.loads(Path("pyproject.toml").read_text(encoding="utf-8"))
-
           versions = {
               "project.version": data["project"]["version"],
               "tool.pixi.workspace.version": data["tool"]["pixi"]["workspace"]["version"],
               "tool.pixi.package.version": data["tool"]["pixi"]["package"]["version"],
           }
-          mismatches = {k: v for k, v in versions.items() if v != expected}
-          if mismatches:
+          if len(set(versions.values())) != 1:
               raise SystemExit(
-                  f"Tag {tag!r} (expected {expected!r}) does not match pyproject.toml: {mismatches}"
+                  f"Version mismatch inside pyproject.toml: {versions}"
               )
-          print(f"All versions match tag {tag}: {expected}")
+
+          ref = os.environ.get("GITHUB_REF", "")
+          if ref.startswith("refs/tags/v"):
+              tag = os.environ["GITHUB_REF_NAME"]
+              expected = tag.removeprefix("v")
+              mismatches = {k: v for k, v in versions.items() if v != expected}
+              if mismatches:
+                  raise SystemExit(
+                      f"Tag {tag!r} (expected {expected!r}) does not match pyproject.toml: {mismatches}"
+                  )
+              print(f"All versions match tag {tag}: {expected}")
+          else:
+              print(f"All pyproject.toml versions match: {versions['project.version']}")
           PY
 
   build-sdist:
     name: Build sdist
     needs: [verify-version]
-    if: always() && (needs.verify-version.result == 'success' || needs.verify-version.result == 'skipped')
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -73,7 +79,6 @@ jobs:
   build-wheels-macos:
     name: Build wheel (macos-arm64, py${{ matrix.python-version }})
     needs: [verify-version]
-    if: always() && (needs.verify-version.result == 'success' || needs.verify-version.result == 'skipped')
     runs-on: macos-15
     strategy:
       fail-fast: false
@@ -137,7 +142,6 @@ jobs:
   build-wheels-linux:
     name: Build wheel (${{ matrix.target.name }}, py${{ matrix.python-version }})
     needs: [verify-version]
-    if: always() && (needs.verify-version.result == 'success' || needs.verify-version.result == 'skipped')
     runs-on: ${{ matrix.target.runs-on }}
     strategy:
       fail-fast: false
