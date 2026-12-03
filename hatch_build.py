@@ -86,6 +86,15 @@ def _resolve_target_flags(version: str) -> list[str]:
     return []
 
 
+def _resolve_mojo_executable() -> str:
+    """Prefer the `mojo` binary installed alongside the active Python interpreter."""
+    env_mojo = Path(sys.executable).parent / "mojo"
+    if env_mojo.is_file() and os.access(env_mojo, os.X_OK):
+        return str(env_mojo)
+    found = shutil.which("mojo")
+    return found if found is not None else "mojo"
+
+
 def _build_env(platform_tag: str) -> dict[str, str]:
     """Prepare subprocess environment for `mojo build`."""
     env = os.environ.copy()
@@ -191,18 +200,19 @@ class CustomBuildHook(BuildHookInterface[BuilderConfig]):
         target_flags = _resolve_target_flags(version)
         env = _build_env(platform_tag)
 
+        mojo_exe = _resolve_mojo_executable()
         with tempfile.TemporaryDirectory(prefix="mojn_precompile_") as tmp:
             tmp_path = Path(tmp)
             mojn_mojoc = tmp_path / "mojn.mojoc"
             subprocess.run(
-                ["mojo", "precompile", str(src_dir), "-o", str(mojn_mojoc)],
+                [mojo_exe, "precompile", str(src_dir), "-o", str(mojn_mojoc)],
                 cwd=project_root,
                 env=env,
                 check=True,
             )
 
             cmd = [
-                "mojo",
+                mojo_exe,
                 "build",
                 "--optimization-level",
                 "3",

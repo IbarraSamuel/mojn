@@ -75,7 +75,7 @@ Fast, RFC 8259 compliant flat-tape JSON parser, zero-copy views, and compile-tim
 ### Requirements
 
 - [Pixi](https://pixi.sh) package manager
-- Mojo `1.3.*` (via the `https://prefix.dev/max-nightly` channel)
+- Mojo `1.3.0.dev2026120205` (pinned via the `https://prefix.dev/max-nightly` channel; nightly updates are explicit)
 - Supported platforms: `linux-64` and `osx-arm64` (Apple Silicon)
 
 ### Option 1: Pixi Git Dependency (Recommended)
@@ -90,7 +90,7 @@ preview = ["pixi-build"]
 channel-priority = "disabled"
 
 [dependencies]
-mojo = "1.3.*"
+mojo = "==1.3.0.dev2026120205"
 mojn = { git = "https://github.com/IbarraSamuel/mojn.git", branch = "main" }
 ```
 
@@ -104,7 +104,7 @@ preview = ["pixi-build"]
 channel-priority = "disabled"
 
 [tool.pixi.dependencies]
-mojo = "1.3.*"
+mojo = "==1.3.0.dev2026120205"
 mojn = { git = "https://github.com/IbarraSamuel/mojn.git", branch = "main" }
 ```
 
@@ -580,7 +580,7 @@ pixi run test-python
 
 ### Installation
 
-While `mojn` tracks Mojo `1.3` nightly, installing the Python package pulls **`mojo-compiler`** from Modular's nightly wheel index:
+While `mojn` pins Mojo nightly (`1.3.0.dev2026120205`), installing the Python package pulls **`mojo-compiler`** from Modular's nightly wheel index:
 
 ```bash
 # Install from PyPI with pip

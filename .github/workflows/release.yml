@@ -100,7 +100,7 @@ jobs:
             --extra-index-url https://whl.modular.com/nightly/simple/ \
             --index-strategy unsafe-best-match \
             --prerelease=allow \
-            "hatchling>=1.26" packaging "mojo-compiler>=1.3.0.dev2026120205,<2.0.0"
+            "hatchling>=1.26" packaging "mojo-compiler==1.3.0.dev2026120205"
 
       - name: Build wheel
         run: |
@@ -169,7 +169,7 @@ jobs:
             --extra-index-url https://whl.modular.com/nightly/simple/ \
             --index-strategy unsafe-best-match \
             --prerelease=allow \
-            "hatchling>=1.26" packaging "mojo-compiler>=1.3.0.dev2026120205,<2.0.0"
+            "hatchling>=1.26" packaging "mojo-compiler==1.3.0.dev2026120205"
 
       - name: Build wheel
         run: |
