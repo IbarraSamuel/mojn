@@ -44,9 +44,7 @@ __enum KindTag(Equatable, ImplicitlyCopyable, Writable):
 
 
 @fieldwise_init
-struct _Kind[id: Int](
-    Equatable, ImplicitlyCopyable, TrivialRegisterPassable, Writable
-):
+struct _Kind[id: Int](Equatable, TrivialRegisterPassable, Writable):
     """Compile-time kind token used to cast and inspect `Json` values."""
 
     @inline(.always)

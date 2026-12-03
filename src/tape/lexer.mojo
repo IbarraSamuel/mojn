@@ -10,30 +10,30 @@ Credits:
 """
 
 from std.bit import count_trailing_zeros
-from std.collections import Array, Span
+from std.collections import Array, ImmSpan
 from std.memory import ImmPointer, bitcast, pack_bits, unsafe_memcpy
 from std.sys.info import CompilationTarget
 from std.sys.intrinsics import llvm_intrinsic
 
 comptime _SIMD_W: Int = 16
-comptime _U8x16 = SIMD[DType.uint8, 16]
+comptime _U8x16 = SIMD[.uint8, 16]
 comptime _HAS_BYTE_SHUFFLE = (
     CompilationTarget.has_neon() or CompilationTarget.has_avx2()
 )
 
 
 @inline(.always)
-def _simd16_to_u64x2(mask: SIMD[DType.bool, 16]) -> SIMD[DType.uint64, 2]:
+def _simd16_to_u64x2(mask: SIMD[.bool, 16]) -> SIMD[.uint64, 2]:
     """Reinterpret a 16-lane boolean mask as two `UInt64`s (0xFF per matching byte).
 
     On ARM64 NEON this avoids `pack_bits`'s multi-instruction horizontal reduction
     and `any()`'s `umaxv`, lowering to direct `fmov` + `orr` + `ctz >> 3`.
     """
-    return bitcast[DType.uint64, 2](mask.select(_U8x16(0xFF), _U8x16(0)))
+    return bitcast[.uint64, 2](mask.select(_U8x16(0xFF), _U8x16(0)))
 
 
 @inline(.always)
-def _first_match_16(mask: SIMD[DType.bool, 16]) -> Int:
+def _first_match_16(mask: SIMD[.bool, 16]) -> Int:
     """Return index `[0..15]` of first True lane, or `16` if none match."""
     comptime if CompilationTarget.has_neon():
         var m = _simd16_to_u64x2(mask)
@@ -342,7 +342,7 @@ def _is_valid_utf8_scalar(ptr: ImmPointer[Byte, _], n: Int) -> Bool:
     return True
 
 
-def is_valid_utf8_fast(data: Span[Byte, _]) -> Bool:
+def is_valid_utf8_fast(data: ImmSpan[Byte, _]) -> Bool:
     """Validate RFC 3629 UTF-8 using Keiser-Lemire SIMD LUTs (scalar at comptime).
     """
     var ptr = data.unsafe_ptr()
@@ -373,7 +373,7 @@ def scan_string[
     while p < n:
         while p + _SIMD_W <= n:
             var v = ptr.unsafe_load[width=_SIMD_W](p)
-            var stop: SIMD[DType.bool, _SIMD_W]
+            var stop: SIMD[.bool, _SIMD_W]
             comptime if strict:
                 stop = (
                     v.eq(Byte(ord('"')))
@@ -480,7 +480,7 @@ def _parse_hex4_inline(ptr: ImmPointer[Byte, _], pos: Int) -> Int:
 
 @inline(.always)
 def _is_8_digits_at(ptr: ImmPointer[Byte, _], p: Int) -> Bool:
-    var v = bitcast[DType.uint64, 1](ptr.unsafe_load[width=8](p))[0]
+    var v = bitcast[.uint64, 1](ptr.unsafe_load[width=8](p))[0]
     var a = v + 0x4646464646464646
     var b = v - 0x3030303030303030
     return ((a | b) & 0x8080808080808080) == 0

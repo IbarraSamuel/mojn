@@ -14,7 +14,7 @@ from std.builtin.globals import global_constant
 from std.builtin.rebind import downcast
 from std.builtin.tuple import __TupleLike
 from std.builtin.variadics import TypeList
-from std.collections import Array, Dict, List, Set, Span
+from std.collections import Array, Dict, ImmSpan, List, Set, Span
 from std.collections.string.string_span import get_static_string
 from std.memory import (
     ImmPointer,
@@ -93,35 +93,36 @@ def _escape_json_key_str(name: StaticString) -> String:
     var out = String()
     for i in range(n):
         var b = bytes[i]
-        if b == Byte(ord('"')):
-            out += '\\"'
-        elif b == Byte(ord("\\")):
-            out += "\\\\"
-        elif b == Byte(ord("\n")):
-            out += "\\n"
-        elif b == Byte(ord("\r")):
-            out += "\\r"
-        elif b == Byte(ord("\t")):
-            out += "\\t"
-        elif b == Byte(0x08):
-            out += "\\b"
-        elif b == Byte(0x0C):
-            out += "\\f"
-        elif b < Byte(0x20):
-            var esc: Array[Byte, 6] = [
-                Byte(ord("\\")),
-                Byte(ord("u")),
-                Byte(ord("0")),
-                Byte(ord("0")),
-                hex[unsafe_offset=Int(b >> 4)],
-                hex[unsafe_offset=Int(b & 0x0F)],
-            ]
-            out += StringSpan(unsafe_from_utf8=Span(esc))
-        else:
-            var ch = b
-            out += StringSpan(
-                unsafe_from_utf8=Span(unsafe_ptr=Pointer(to=ch), length=1)
-            )
+        match b:
+            case 0x22:  # '"'
+                out += '\\"'
+            case 0x5C:  # '\\'
+                out += "\\\\"
+            case 0x0A:  # '\n'
+                out += "\\n"
+            case 0x0D:  # '\r'
+                out += "\\r"
+            case 0x09:  # '\t'
+                out += "\\t"
+            case 0x08:
+                out += "\\b"
+            case 0x0C:
+                out += "\\f"
+            case _ if b < Byte(0x20):
+                var esc: Array[Byte, 6] = [
+                    Byte(ord("\\")),
+                    Byte(ord("u")),
+                    Byte(ord("0")),
+                    Byte(ord("0")),
+                    hex[unsafe_offset=Int(b >> 4)],
+                    hex[unsafe_offset=Int(b & 0x0F)],
+                ]
+                out += StringSpan(unsafe_from_utf8=Span(esc))
+            case _:
+                var ch = b
+                out += StringSpan(
+                    unsafe_from_utf8=Span(unsafe_ptr=Pointer(to=ch), length=1)
+                )
     return out^
 
 
@@ -135,7 +136,6 @@ def _key_token_static[
 
 def _struct_has_guaranteed_prior_field[T: AnyType, fi: Int]() -> Bool:
     """Return True if some field `j < fi` is unconditionally emitted."""
-    var found = False
     comptime for j in range(fi):
         comptime if (
             not _field_is_skipped[T, j]()
@@ -143,8 +143,8 @@ def _struct_has_guaranteed_prior_field[T: AnyType, fi: Int]() -> Bool:
             and not _field_skip_if_none[T, j]()
             and not _field_skip_if_empty[T, j]()
         ):
-            found = True
-    return found
+            return True
+    return False
 
 
 # --- 4 KB Stack-Buffered Byte Writer ---
@@ -165,7 +165,7 @@ struct _JsonBuf[W: Writer, origin: MutOrigin](Movable):
     var sptr: MutPointer[Byte, MutUntrackedOrigin]
     var pos: Int
     var cap: Int
-    var out: Pointer[Self.W, Self.origin]
+    var out: MutPointer[Self.W, Self.origin]
 
     @inline(.always)
     def __init__(out self, mut writer: Self.W, initial_hint: Int = 0):
@@ -306,14 +306,10 @@ struct _JsonBuf[W: Writer, origin: MutOrigin](Movable):
         self.ensure(5)
         var p = self._dst_ptr().unsafe_offset(self.pos)
         if v:
-            p.unsafe_store[width=4](
-                0, bitcast[DType.uint8, 4](UInt32(0x65757274))
-            )
+            p.unsafe_store[width=4](0, bitcast[.uint8, 4](UInt32(0x65757274)))
             self.pos += 4
         else:
-            p.unsafe_store[width=4](
-                0, bitcast[DType.uint8, 4](UInt32(0x736C6166))
-            )
+            p.unsafe_store[width=4](0, bitcast[.uint8, 4](UInt32(0x736C6166)))
             p[unsafe_offset=4] = Byte(ord("e"))
             self.pos += 5
 
@@ -321,7 +317,7 @@ struct _JsonBuf[W: Writer, origin: MutOrigin](Movable):
     def put_null(mut self):
         self.ensure(4)
         var p = self._dst_ptr().unsafe_offset(self.pos)
-        p.unsafe_store[width=4](0, bitcast[DType.uint8, 4](UInt32(0x6C6C756E)))
+        p.unsafe_store[width=4](0, bitcast[.uint8, 4](UInt32(0x6C6C756E)))
         self.pos += 4
 
     @inline(.always)
@@ -337,9 +333,7 @@ struct _JsonBuf[W: Writer, origin: MutOrigin](Movable):
     @inline(.always)
     def put_float[
         dtype: DType
-    ](mut self, v: Scalar[dtype]) where (
-        dtype == DType.float64 or dtype == DType.float32
-    ):
+    ](mut self, v: Scalar[dtype]) where dtype == .float64 or dtype == .float32:
         self.ensure(MAX_FLOAT_BYTES)
         self.pos += format_float[dtype](
             v, self._dst_ptr().unsafe_offset(self.pos)
@@ -438,7 +432,7 @@ struct _JsonBuf[W: Writer, origin: MutOrigin](Movable):
         self.pos = op
 
     @inline(.always)
-    def put_json_string(mut self, bytes: Span[Byte, _]):
+    def put_json_string(mut self, bytes: ImmSpan[Byte, _]):
         """Write a JSON-quoted string from UTF-8 bytes with SIMD copy-while-escaping.
         """
         var n = len(bytes)
@@ -500,7 +494,7 @@ struct _JsonBuf[W: Writer, origin: MutOrigin](Movable):
         self.put_byte(Byte(ord('"')))
 
 
-def write_json_string(bytes: Span[Byte, _], mut writer: Some[Writer]):
+def write_json_string(bytes: ImmSpan[Byte, _], mut writer: Some[Writer]):
     """Write a JSON-quoted string from UTF-8 bytes using a 16-byte SIMD scan."""
     var jb = _JsonBuf[type_of(writer), origin_of(writer)](writer)
     jb.put_json_string(bytes)
@@ -639,41 +633,61 @@ def _write_json_buf[
     comptime r = reflect[T]
     comptime bname = r.base_name()
 
-    comptime if T == Bool:
-        jb.put_bool(rebind[Bool](val))
-    elif T == Int:
-        jb.put_i64(Int64(rebind[Int](val)))
-    elif T == Int64:
-        jb.put_i64(rebind[Int64](val))
-    elif T == Int32:
-        jb.put_i64(Int64(rebind[Int32](val)))
-    elif T == Int16:
-        jb.put_i64(Int64(rebind[Int16](val)))
-    elif T == Int8:
-        jb.put_i64(Int64(rebind[Int8](val)))
-    elif T == UInt:
-        jb.put_u64(UInt64(rebind[UInt](val)))
-    elif T == UInt64:
-        jb.put_u64(rebind[UInt64](val))
-    elif T == UInt32:
-        jb.put_u64(UInt64(rebind[UInt32](val)))
-    elif T == UInt16:
-        jb.put_u64(UInt64(rebind[UInt16](val)))
-    elif T == UInt8:
-        jb.put_u64(UInt64(rebind[UInt8](val)))
-    elif T == Float64:
-        jb.put_float[DType.float64](rebind[Float64](val))
-    elif T == Float32:
-        jb.put_float[DType.float32](rebind[Float32](val))
-    elif T == String:
-        jb.put_json_string(rebind[String](val).as_bytes())
-    elif T == StaticString:
-        jb.put_json_string(rebind[StaticString](val).as_bytes())
-    elif bname == "StringSpan":
+    comptime match T:
+        case == Bool:
+            jb.put_bool(rebind[Bool](val))
+            return
+        case == Int:
+            jb.put_i64(Int64(rebind[Int](val)))
+            return
+        case == Int64:
+            jb.put_i64(rebind[Int64](val))
+            return
+        case == Int32:
+            jb.put_i64(Int64(rebind[Int32](val)))
+            return
+        case == Int16:
+            jb.put_i64(Int64(rebind[Int16](val)))
+            return
+        case == Int8:
+            jb.put_i64(Int64(rebind[Int8](val)))
+            return
+        case == UInt:
+            jb.put_u64(UInt64(rebind[UInt](val)))
+            return
+        case == UInt64:
+            jb.put_u64(rebind[UInt64](val))
+            return
+        case == UInt32:
+            jb.put_u64(UInt64(rebind[UInt32](val)))
+            return
+        case == UInt16:
+            jb.put_u64(UInt64(rebind[UInt16](val)))
+            return
+        case == UInt8:
+            jb.put_u64(UInt64(rebind[UInt8](val)))
+            return
+        case == Float64:
+            jb.put_float[.float64](rebind[Float64](val))
+            return
+        case == Float32:
+            jb.put_float[.float32](rebind[Float32](val))
+            return
+        case == String:
+            jb.put_json_string(rebind[String](val).as_bytes())
+            return
+        case == StaticString:
+            jb.put_json_string(rebind[StaticString](val).as_bytes())
+            return
+        case == NoneType:
+            jb.put_null()
+            return
+        case _:
+            pass
+
+    comptime if bname == "StringSpan":
         ref sp = rebind[StringSpan[ImmOrigin(origin_of(val))]](val)
         jb.put_json_string(sp.as_bytes())
-    elif T == NoneType:
-        jb.put_null()
     elif bname == "Optional":
         comptime assert conforms_to(T, Boolable & EnumLike)
         ref opt = rebind[downcast[T, Boolable & EnumLike]](val)
@@ -684,12 +698,10 @@ def _write_json_buf[
             comptime assert conforms_to(type_of(pt), __TupleLike)
             _write_json_buf[pretty](pt[0], jb, depth, indent)
     elif bname == "List":
-        comptime assert conforms_to(T, Iterable)
-        comptime RawElem = downcast[T, Iterable].IteratorType[
-            origin_of()
-        ].Element
-        comptime assert conforms_to(RawElem, Copyable & Deinitable)
-        comptime Elem = downcast[RawElem, Copyable & Deinitable]
+        comptime assert conforms_to(T, IterableOwned)
+        comptime RawElem = downcast[T, IterableOwned].IteratorOwnedType.Element
+        comptime assert conforms_to(RawElem, Movable & Deinitable)
+        comptime Elem = downcast[RawElem, Movable & Deinitable]
         ref lst = rebind[List[Elem]](val)
         var n = len(lst)
         if n == 0:
@@ -708,12 +720,10 @@ def _write_json_buf[
             jb.put_indent(depth * indent)
         jb.put_byte(Byte(ord("]")))
     elif bname == "Array":
-        comptime assert conforms_to(T, Iterable & Movable & Deinitable)
-        comptime RawElem = downcast[T, Iterable].IteratorType[
-            origin_of()
-        ].Element
-        comptime assert conforms_to(RawElem, Copyable & Deinitable)
-        comptime Elem = downcast[RawElem, Copyable & Deinitable]
+        comptime assert conforms_to(T, IterableOwned & Movable & Deinitable)
+        comptime RawElem = downcast[T, IterableOwned].IteratorOwnedType.Element
+        comptime assert conforms_to(RawElem, Movable & Deinitable)
+        comptime Elem = downcast[RawElem, Movable & Deinitable]
         comptime N = _static_len[downcast[T, Movable & Deinitable]]()
         ref arr = rebind[Array[Elem, N]](val)
         if N == 0:
@@ -956,7 +966,7 @@ def _write_json_buf[
                 jb.put_indent(depth * indent)
         jb.put_byte(Byte(ord("}")))
     else:
-        comptime assert False, String(t"to_json: unsupported type '{r.name()}'")
+        comptime assert False, t"to_json: unsupported type '{r.name()}'"
 
 
 def write_json[T: AnyType](ref val: T, mut writer: Some[Writer]):
@@ -1015,7 +1025,7 @@ def try_to_json[T: AnyType](ref val: T) -> Result[String]:
 
 
 @fieldwise_init
-struct _NodeSerFrame(Copyable, Movable, TrivialRegisterPassable):
+struct _NodeSerFrame(TrivialRegisterPassable):
     var next_sibling: UInt32
     var is_object: Bool
 
@@ -1058,7 +1068,7 @@ def _write_node_as_json_buf[
                 comptime if is_eager:
                     var bits = n.unpack_u64()
                     var fv = Pointer(to=bits).unsafe_bitcast[Float64]()[]
-                    jb.put_float[DType.float64](fv)
+                    jb.put_float[.float64](fv)
                 else:
                     jb.put_bytes(
                         doc_ptr.unsafe_offset(Int(n.start)), Int(n.len)

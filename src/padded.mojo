@@ -5,7 +5,7 @@ Credits:
   Geoff Langdale & Daniel Lemire's `simdjson` (Apache-2.0) and YaoYuan's `yyjson` (MIT).
 """
 
-from std.collections import List, Span
+from std.collections import ImmSpan, List
 from std.memory import unsafe_memcpy
 
 from .tape.stage1 import STAGE1_PADDING
@@ -22,11 +22,12 @@ struct PaddedJson(Movable):
     var _buf: List[Byte]
     var _len: Int
 
-    def __init__(out self, data: Span[Byte, _]):
+    def __init__(out self, data: ImmSpan[Byte, _]):
         var n = len(data)
         var total = n + STAGE1_PADDING
-        self._buf = List[Byte](capacity=total)
-        self._buf.resize(unsafe_uninit_length=total)
+        # SAFETY: All `[0, n)` bytes are copied from `data` and `[n, total)`
+        # padding bytes are zero-initialized before `__init__` returns.
+        self._buf = List[Byte](unsafe_uninit_length=total)
         var dst = self._buf.unsafe_ptr()
         if n > 0:
             unsafe_memcpy(dest=dst, src=data.unsafe_ptr(), count=n)
@@ -44,8 +45,10 @@ struct PaddedJson(Movable):
     @inline(.always)
     def as_bytes(
         ref self,
-    ) -> Span[Byte, ImmOrigin(origin_of(self))]:
-        return Span[Byte, ImmOrigin(origin_of(self))](
+    ) -> ImmSpan[Byte, ImmOrigin(origin_of(self))]:
+        # SAFETY: `self._buf` owns `self._len + STAGE1_PADDING` initialized
+        # bytes for the lifetime of `self`.
+        return ImmSpan[Byte, ImmOrigin(origin_of(self))](
             unsafe_ptr=self._buf.unsafe_ptr()
             .unsafe_mut_cast[False]()
             .unsafe_origin_cast[ImmOrigin(origin_of(self))](),

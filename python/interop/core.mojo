@@ -1,9 +1,9 @@
 """CPython interoperability implementation for `mojn`."""
 
-from std.collections import Array, List, Optional, Span
+from std.collections import Array, ImmSpan, List, Optional
 from std.ffi import _Global, c_char, c_int, c_long, c_size_t
 from std.math import isinf, isnan
-from std.memory import Pointer, bitcast, unsafe_memcpy
+from std.memory import MutPointer, Pointer, bitcast, unsafe_memcpy
 from std.python import Python, PythonObject
 from std.python._cpython import (
     GILReleased,
@@ -180,10 +180,12 @@ comptime _PY_CACHE = _Global[
 ]
 
 
-def _get_cache() raises -> Pointer[_PyCache, MutUntrackedOrigin]:
+def _get_cache() raises -> MutPointer[_PyCache, MutUntrackedOrigin]:
     var cache = _PY_CACHE.get_or_create_ptr()
     cache[].ensure_types()
-    return Pointer[_PyCache, MutUntrackedOrigin](unsafe_from_address=Int(cache))
+    return MutPointer[_PyCache, MutUntrackedOrigin](
+        unsafe_from_address=Int(cache)
+    )
 
 
 # --- Python error helpers ---
@@ -255,19 +257,19 @@ struct _InputBytes(Movable):
         self.owned = List[Byte]()
         self.ok = False
 
-    def as_span(ref self) -> Span[Byte, ImmUntrackedOrigin]:
+    def as_span(ref self) -> ImmSpan[Byte, ImmUntrackedOrigin]:
         if len(self.owned) > 0:
-            return Span[Byte, ImmUntrackedOrigin](
+            return ImmSpan[Byte, ImmUntrackedOrigin](
                 unsafe_ptr=self.owned.unsafe_ptr()
                 .unsafe_mut_cast[False]()
                 .unsafe_origin_cast[ImmUntrackedOrigin](),
                 length=len(self.owned),
             )
         if case .some(p) = self.ptr:
-            return Span[Byte, ImmUntrackedOrigin](
+            return ImmSpan[Byte, ImmUntrackedOrigin](
                 unsafe_ptr=p, length=self.length
             )
-        return Span[Byte, ImmUntrackedOrigin]()
+        return ImmSpan[Byte, ImmUntrackedOrigin]()
 
 
 def _extract_input_bytes(obj: PythonObject) raises -> _InputBytes:
@@ -310,8 +312,8 @@ def _extract_input_bytes(obj: PythonObject) raises -> _InputBytes:
         if sz > 0:
             var opt_ptr = cache[].bytearray_as_string(obj._obj_ptr)
             if case .some(p) = opt_ptr:
-                out.owned.reserve(sz)
-                out.owned.resize(unsafe_uninit_length=sz)
+                # SAFETY: All `sz` bytes are initialized by `unsafe_memcpy`.
+                out.owned = List[Byte](unsafe_uninit_length=sz)
                 unsafe_memcpy(dest=out.owned.unsafe_ptr(), src=p, count=sz)
             else:
                 return out^
@@ -324,7 +326,7 @@ def _extract_input_bytes(obj: PythonObject) raises -> _InputBytes:
 
 
 def _is_none(
-    obj: PythonObject, cache: Pointer[_PyCache, MutUntrackedOrigin]
+    obj: PythonObject, cache: MutPointer[_PyCache, MutUntrackedOrigin]
 ) -> Bool:
     return obj._obj_ptr == cache[].none_obj._obj_ptr
 
@@ -345,7 +347,7 @@ def _parse_mode_arg(mode_obj: PythonObject) raises -> Int:
 # --- Fast tape -> Python object conversion ---
 
 
-def _py_str_from_span(span: Span[Byte, _]) raises -> PythonObject:
+def _py_str_from_span(span: ImmSpan[Byte, _]) raises -> PythonObject:
     ref cpython = Python().cpython()
     var ptr = cpython.PyUnicode_DecodeUTF8(StringSpan(unsafe_from_utf8=span))
     if not ptr:
@@ -354,7 +356,7 @@ def _py_str_from_span(span: Span[Byte, _]) raises -> PythonObject:
 
 
 def _py_bytes_from_span(
-    span: Span[Byte, _], cache: Pointer[_PyCache, MutUntrackedOrigin]
+    span: ImmSpan[Byte, _], cache: MutPointer[_PyCache, MutUntrackedOrigin]
 ) raises -> PythonObject:
     var p = cache[].bytes_from_string_and_size(
         span.unsafe_ptr()
@@ -370,7 +372,7 @@ def _py_bytes_from_span(
 def _call_one_arg(
     callable_obj: PythonObject,
     arg: PythonObject,
-    cache: Pointer[_PyCache, MutUntrackedOrigin],
+    cache: MutPointer[_PyCache, MutUntrackedOrigin],
 ) raises -> PythonObject:
     if cache[].has_call_one_arg:
         var res_ptr = cache[].call_one_arg(callable_obj._obj_ptr, arg._obj_ptr)
@@ -383,7 +385,7 @@ def _call_one_arg(
 def _key_to_py[
     mode: Mode
 ](ref node: Node, doc_ptr: ImmPointer[Byte, _]) raises -> PythonObject:
-    var key_span = Span[Byte, ImmUntrackedOrigin](
+    var key_span = ImmSpan[Byte, ImmUntrackedOrigin](
         unsafe_ptr=doc_ptr.unsafe_offset(
             Int(node.key_start)
         ).unsafe_origin_cast[ImmUntrackedOrigin](),
@@ -406,7 +408,7 @@ def _key_to_py[
 
 
 def _py_big_int_from_span(
-    raw: Span[Byte, _], cache: Pointer[_PyCache, MutUntrackedOrigin]
+    raw: ImmSpan[Byte, _], cache: MutPointer[_PyCache, MutUntrackedOrigin]
 ) raises -> PythonObject:
     var s = String(StringSpan(unsafe_from_utf8=raw))
     var ptr = cache[].long_from_string(
@@ -426,7 +428,7 @@ def _node_to_py[
     node_idx: UInt32,
     doc_ptr: ImmPointer[Byte, _],
     nodes_ptr: ImmPointer[Node, _],
-    cache: Pointer[_PyCache, MutUntrackedOrigin],
+    cache: MutPointer[_PyCache, MutUntrackedOrigin],
     parse_float: PythonObject,
     parse_int: PythonObject,
 ) raises -> PythonObject:
@@ -480,7 +482,7 @@ def _node_to_py[
             return l_obj^
 
         case .String:
-            var raw = Span[Byte, ImmUntrackedOrigin](
+            var raw = ImmSpan[Byte, ImmUntrackedOrigin](
                 unsafe_ptr=doc_ptr.unsafe_offset(
                     Int(node.start)
                 ).unsafe_origin_cast[ImmUntrackedOrigin](),
@@ -503,7 +505,7 @@ def _node_to_py[
 
         case .Integer:
             comptime if has_parse_int and mode != Mode.Eager:
-                var raw = Span[Byte, ImmUntrackedOrigin](
+                var raw = ImmSpan[Byte, ImmUntrackedOrigin](
                     unsafe_ptr=doc_ptr.unsafe_offset(
                         Int(node.start)
                     ).unsafe_origin_cast[ImmUntrackedOrigin](),
@@ -526,7 +528,7 @@ def _node_to_py[
                         raise Error("PYERR")
                     return PythonObject(from_owned=p)
                 else:
-                    var raw = Span[Byte, ImmUntrackedOrigin](
+                    var raw = ImmSpan[Byte, ImmUntrackedOrigin](
                         unsafe_ptr=doc_ptr.unsafe_offset(
                             Int(node.start)
                         ).unsafe_origin_cast[ImmUntrackedOrigin](),
@@ -553,7 +555,7 @@ def _node_to_py[
 
         case .Float:
             comptime if has_parse_float and mode != Mode.Eager:
-                var raw = Span[Byte, ImmUntrackedOrigin](
+                var raw = ImmSpan[Byte, ImmUntrackedOrigin](
                     unsafe_ptr=doc_ptr.unsafe_offset(
                         Int(node.start)
                     ).unsafe_origin_cast[ImmUntrackedOrigin](),
@@ -569,9 +571,9 @@ def _node_to_py[
                 var fv: Float64
                 comptime if mode == Mode.Eager:
                     var bits = node.unpack_u64()
-                    fv = bitcast[DType.float64, 1](bits)
+                    fv = bitcast[.float64, 1](bits)
                 else:
-                    var raw = Span[Byte, ImmUntrackedOrigin](
+                    var raw = ImmSpan[Byte, ImmUntrackedOrigin](
                         unsafe_ptr=doc_ptr.unsafe_offset(
                             Int(node.start)
                         ).unsafe_origin_cast[ImmUntrackedOrigin](),
@@ -926,7 +928,7 @@ def _dispatch_node_to_py[
     root_idx: UInt32,
     doc_ptr: ImmPointer[Byte, _],
     nodes_ptr: ImmPointer[Node, _],
-    cache: Pointer[_PyCache, MutUntrackedOrigin],
+    cache: MutPointer[_PyCache, MutUntrackedOrigin],
     parse_float: PythonObject,
     has_parse_float: Bool,
     parse_int: PythonObject,
@@ -952,7 +954,7 @@ def _dispatch_node_to_py[
 def _loads_impl[
     mode: Mode
 ](
-    bytes: Span[Byte, ImmUntrackedOrigin],
+    bytes: ImmSpan[Byte, ImmUntrackedOrigin],
     parse_float: PythonObject,
     has_parse_float: Bool,
     parse_int: PythonObject,
@@ -1146,7 +1148,10 @@ def py_parse(data_obj: PythonObject) raises -> PythonObject:
             var store = _Store(key_index^, arena^, array_slots^)
             doc_opt = Optional(
                 JsonDocument[Mode.Eager, ImmUntrackedOrigin](
-                    Span[Byte, ImmUntrackedOrigin](), nodes^, store^, root_idx
+                    ImmSpan[Byte, ImmUntrackedOrigin](),
+                    nodes^,
+                    store^,
+                    root_idx,
                 )
             )
     _ = inp^
@@ -1180,7 +1185,7 @@ def py_parse_file(path_obj: PythonObject) raises -> PythonObject:
                 var store = _Store(key_index^, arena^, array_slots^)
                 doc_opt = Optional(
                     JsonDocument[Mode.Eager, ImmUntrackedOrigin](
-                        Span[Byte, ImmUntrackedOrigin](),
+                        ImmSpan[Byte, ImmUntrackedOrigin](),
                         nodes^,
                         store^,
                         root_idx,
@@ -1265,13 +1270,13 @@ def py_query_pointer(
     var py = Python()
     with GILReleased(py):
         try:
-            var sub: Span[Byte, ImmUntrackedOrigin]
+            var sub: ImmSpan[Byte, ImmUntrackedOrigin]
             if mode_id == 0:
                 var cur = open_cursor[Mode.Strict](bytes)
                 var found = cur.at_pointer(pointer)
                 if not found:
                     err_kind = 3
-                    sub = Span[Byte, ImmUntrackedOrigin]()
+                    sub = ImmSpan[Byte, ImmUntrackedOrigin]()
                 else:
                     sub = cur.raw_span()
             else:
@@ -1279,7 +1284,7 @@ def py_query_pointer(
                 var found = cur.at_pointer(pointer)
                 if not found:
                     err_kind = 3
-                    sub = Span[Byte, ImmUntrackedOrigin]()
+                    sub = ImmSpan[Byte, ImmUntrackedOrigin]()
                 else:
                     sub = cur.raw_span()
 
@@ -1365,7 +1370,7 @@ def _put_u4_escape[W: Writer](mut jb: _JsonBuf[W, _], code_unit: UInt32):
 
 def _put_json_string_ascii[
     W: Writer
-](bytes: Span[Byte, _], mut jb: _JsonBuf[W, _]):
+](bytes: ImmSpan[Byte, _], mut jb: _JsonBuf[W, _]):
     """Write a JSON-quoted string escaping all non-ASCII codepoints as `\\uXXXX`.
     """
     var n = len(bytes)
@@ -1375,24 +1380,25 @@ def _put_json_string_ascii[
     while i < n:
         var b = ptr[unsafe_offset=i]
         if b < Byte(0x80):
-            if b == Byte(ord('"')):
-                jb.put_static['\\"']()
-            elif b == Byte(ord("\\")):
-                jb.put_static["\\\\"]()
-            elif b == Byte(0x08):
-                jb.put_static["\\b"]()
-            elif b == Byte(0x09):
-                jb.put_static["\\t"]()
-            elif b == Byte(0x0A):
-                jb.put_static["\\n"]()
-            elif b == Byte(0x0C):
-                jb.put_static["\\f"]()
-            elif b == Byte(0x0D):
-                jb.put_static["\\r"]()
-            elif b < Byte(0x20):
-                _put_u4_escape(jb, UInt32(b))
-            else:
-                jb.put_byte(b)
+            match b:
+                case 0x22:  # '"'
+                    jb.put_static['\\"']()
+                case 0x5C:  # '\\'
+                    jb.put_static["\\\\"]()
+                case 0x08:
+                    jb.put_static["\\b"]()
+                case 0x09:
+                    jb.put_static["\\t"]()
+                case 0x0A:
+                    jb.put_static["\\n"]()
+                case 0x0C:
+                    jb.put_static["\\f"]()
+                case 0x0D:
+                    jb.put_static["\\r"]()
+                case _ if b < Byte(0x20):
+                    _put_u4_escape(jb, UInt32(b))
+                case _:
+                    jb.put_byte(b)
             i += 1
         elif (b & 0xE0) == 0xC0 and i + 1 < n:
             var cp = (UInt32(b & 0x1F) << 6) | UInt32(
@@ -1430,7 +1436,7 @@ def _put_json_string_ascii[
 @inline(.always)
 def _put_str[
     ensure_ascii: Bool, W: Writer
-](bytes: Span[Byte, _], mut jb: _JsonBuf[W, _]):
+](bytes: ImmSpan[Byte, _], mut jb: _JsonBuf[W, _]):
     comptime if ensure_ascii:
         _put_json_string_ascii(bytes, jb)
     else:
@@ -1512,7 +1518,7 @@ def _write_py_json[
     W: Writer,
 ](
     val_ptr: PyObjectPtr,
-    cache: Pointer[_PyCache, MutUntrackedOrigin],
+    cache: MutPointer[_PyCache, MutUntrackedOrigin],
     default_fn: PythonObject,
     mut jb: _JsonBuf[W, _],
     depth: Int,
@@ -1583,7 +1589,7 @@ def _write_py_json[
                 raise Error(
                     "VALUE:Out of range float values are not JSON compliant"
                 )
-        jb.put_float[DType.float64](fv)
+        jb.put_float[.float64](fv)
         return
 
     # Exact dict fast path via PyDict_Next (zero intermediate tuple allocations)
@@ -1827,7 +1833,7 @@ def _dumps_dispatch[
     pretty: Bool, sort_keys: Bool, ensure_ascii: Bool, allow_nan: Bool
 ](
     val_ptr: PyObjectPtr,
-    cache: Pointer[_PyCache, MutUntrackedOrigin],
+    cache: MutPointer[_PyCache, MutUntrackedOrigin],
     default_fn: PythonObject,
     has_default: Bool,
     mut jb: _JsonBuf[String, _],

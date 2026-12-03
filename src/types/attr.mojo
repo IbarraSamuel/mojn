@@ -342,12 +342,11 @@ def _type_rename_all[T: AnyType]() -> Optional[CaseStyle]:
 
 
 def _struct_deny_unknown[T: AnyType]() -> Bool:
-    comptime AT = type_of(reflect[T].annotations()).Ts
-    var found = False
-    comptime for i in range(AT.length):
-        comptime if AT[i] == _DenyUnknownFields:
-            found = True
-    return found
+    comptime AnnTypes = type_of(reflect[T].annotations()).Ts
+    comptime for i in range(AnnTypes.length):
+        comptime if AnnTypes[i] == _DenyUnknownFields:
+            return True
+    return False
 
 
 def _union_tag[E: AnyType]() -> Optional[StaticString]:
@@ -410,57 +409,51 @@ def _effective_case_name[E: EnumLike, idx: Int]() -> StaticString:
 
 
 def _field_is_skipped[T: AnyType, idx: Int]() -> Bool:
-    comptime FT = type_of(reflect[T].field_annotations[idx]()).Ts
-    var found = False
-    comptime for i in range(FT.length):
-        comptime if FT[i] == _Skip:
-            found = True
-    return found
+    comptime FieldAnnTypes = type_of(reflect[T].field_annotations[idx]()).Ts
+    comptime for i in range(FieldAnnTypes.length):
+        comptime if FieldAnnTypes[i] == _Skip:
+            return True
+    return False
 
 
 def _field_is_flattened[T: AnyType, idx: Int]() -> Bool:
-    comptime FT = type_of(reflect[T].field_annotations[idx]()).Ts
-    var found = False
-    comptime for i in range(FT.length):
-        comptime if FT[i] == _Flatten:
-            found = True
-    return found
+    comptime FieldAnnTypes = type_of(reflect[T].field_annotations[idx]()).Ts
+    comptime for i in range(FieldAnnTypes.length):
+        comptime if FieldAnnTypes[i] == _Flatten:
+            return True
+    return False
 
 
 def _field_skip_if_empty[T: AnyType, idx: Int]() -> Bool:
-    comptime FT = type_of(reflect[T].field_annotations[idx]()).Ts
-    var found = False
-    comptime for i in range(FT.length):
-        comptime if FT[i] == _SkipIfEmpty:
-            found = True
-    return found
+    comptime FieldAnnTypes = type_of(reflect[T].field_annotations[idx]()).Ts
+    comptime for i in range(FieldAnnTypes.length):
+        comptime if FieldAnnTypes[i] == _SkipIfEmpty:
+            return True
+    return False
 
 
 def _field_skip_if_none[T: AnyType, idx: Int]() -> Bool:
-    comptime FT = type_of(reflect[T].field_annotations[idx]()).Ts
-    var found = False
-    comptime for i in range(FT.length):
-        comptime if FT[i] == _SkipIfNone:
-            found = True
-    return found
+    comptime FieldAnnTypes = type_of(reflect[T].field_annotations[idx]()).Ts
+    comptime for i in range(FieldAnnTypes.length):
+        comptime if FieldAnnTypes[i] == _SkipIfNone:
+            return True
+    return False
 
 
 def _field_has_default_value[T: AnyType, idx: Int]() -> Bool:
-    comptime FT = type_of(reflect[T].field_annotations[idx]()).Ts
-    var found = False
-    comptime for i in range(FT.length):
-        comptime if conforms_to(FT[i], _IsDefaultAttr):
-            found = True
-    return found
+    comptime FieldAnnTypes = type_of(reflect[T].field_annotations[idx]()).Ts
+    comptime for i in range(FieldAnnTypes.length):
+        comptime if conforms_to(FieldAnnTypes[i], _IsDefaultAttr):
+            return True
+    return False
 
 
 def _field_has_default_init[T: AnyType, idx: Int]() -> Bool:
-    comptime FT = type_of(reflect[T].field_annotations[idx]()).Ts
-    var found = False
-    comptime for i in range(FT.length):
-        comptime if FT[i] == _DefaultInit:
-            found = True
-    return found
+    comptime FieldAnnTypes = type_of(reflect[T].field_annotations[idx]()).Ts
+    comptime for i in range(FieldAnnTypes.length):
+        comptime if FieldAnnTypes[i] == _DefaultInit:
+            return True
+    return False
 
 
 def _field_alias_count[T: AnyType, idx: Int]() -> Int:
@@ -502,60 +495,73 @@ def _write_field_default[
                     ref val_ref = reflect[AttrT].field_ref[0](attrs[i])
                     comptime if ValT == FieldT:
                         comptime assert conforms_to(ValT, Copyable)
+                        # SAFETY: `dst` points to uninitialized field storage.
                         dst.unsafe_write(rebind_var[FieldT](val_ref.copy()))
                     elif ValT == StaticString and FieldT == String:
                         var s = String(rebind[StaticString](val_ref))
                         dst.unsafe_write(rebind_var[FieldT](s^))
-                    elif ValT == Int and FieldT == Int64:
-                        dst.unsafe_write(
-                            rebind_var[FieldT](Int64(rebind[Int](val_ref)))
-                        )
-                    elif ValT == Int and FieldT == Int32:
+                    elif ValT == Int:
                         var iv = rebind[Int](val_ref)
-                        if iv < -2147483648 or iv > 2147483647:
-                            raise Error("Default integer out of Int32 range.")
-                        dst.unsafe_write(rebind_var[FieldT](Int32(iv)))
-                    elif ValT == Int and FieldT == Int16:
-                        var iv = rebind[Int](val_ref)
-                        if iv < -32768 or iv > 32767:
-                            raise Error("Default integer out of Int16 range.")
-                        dst.unsafe_write(rebind_var[FieldT](Int16(iv)))
-                    elif ValT == Int and FieldT == Int8:
-                        var iv = rebind[Int](val_ref)
-                        if iv < -128 or iv > 127:
-                            raise Error("Default integer out of Int8 range.")
-                        dst.unsafe_write(rebind_var[FieldT](Int8(iv)))
-                    elif ValT == Int and FieldT == UInt:
-                        var iv = rebind[Int](val_ref)
-                        if iv < 0:
-                            raise Error(
-                                "Negative default integer cannot convert to"
-                                " UInt."
-                            )
-                        dst.unsafe_write(rebind_var[FieldT](UInt(iv)))
-                    elif ValT == Int and FieldT == UInt64:
-                        var iv = rebind[Int](val_ref)
-                        if iv < 0:
-                            raise Error(
-                                "Negative default integer cannot convert to"
-                                " UInt64."
-                            )
-                        dst.unsafe_write(rebind_var[FieldT](UInt64(iv)))
-                    elif ValT == Int and FieldT == UInt32:
-                        var iv = rebind[Int](val_ref)
-                        if iv < 0 or iv > 4294967295:
-                            raise Error("Default integer out of UInt32 range.")
-                        dst.unsafe_write(rebind_var[FieldT](UInt32(iv)))
-                    elif ValT == Int and FieldT == UInt16:
-                        var iv = rebind[Int](val_ref)
-                        if iv < 0 or iv > 65535:
-                            raise Error("Default integer out of UInt16 range.")
-                        dst.unsafe_write(rebind_var[FieldT](UInt16(iv)))
-                    elif ValT == Int and FieldT == UInt8:
-                        var iv = rebind[Int](val_ref)
-                        if iv < 0 or iv > 255:
-                            raise Error("Default integer out of UInt8 range.")
-                        dst.unsafe_write(rebind_var[FieldT](UInt8(iv)))
+                        comptime match FieldT:
+                            case == Int64:
+                                dst.unsafe_write(rebind_var[FieldT](Int64(iv)))
+                            case == Int32:
+                                if iv < -2147483648 or iv > 2147483647:
+                                    raise Error(
+                                        "Default integer out of Int32 range."
+                                    )
+                                dst.unsafe_write(rebind_var[FieldT](Int32(iv)))
+                            case == Int16:
+                                if iv < -32768 or iv > 32767:
+                                    raise Error(
+                                        "Default integer out of Int16 range."
+                                    )
+                                dst.unsafe_write(rebind_var[FieldT](Int16(iv)))
+                            case == Int8:
+                                if iv < -128 or iv > 127:
+                                    raise Error(
+                                        "Default integer out of Int8 range."
+                                    )
+                                dst.unsafe_write(rebind_var[FieldT](Int8(iv)))
+                            case == UInt:
+                                if iv < 0:
+                                    raise Error(
+                                        "Negative default integer cannot"
+                                        " convert to UInt."
+                                    )
+                                dst.unsafe_write(rebind_var[FieldT](UInt(iv)))
+                            case == UInt64:
+                                if iv < 0:
+                                    raise Error(
+                                        "Negative default integer cannot"
+                                        " convert to UInt64."
+                                    )
+                                dst.unsafe_write(rebind_var[FieldT](UInt64(iv)))
+                            case == UInt32:
+                                if iv < 0 or iv > 4294967295:
+                                    raise Error(
+                                        "Default integer out of UInt32 range."
+                                    )
+                                dst.unsafe_write(rebind_var[FieldT](UInt32(iv)))
+                            case == UInt16:
+                                if iv < 0 or iv > 65535:
+                                    raise Error(
+                                        "Default integer out of UInt16 range."
+                                    )
+                                dst.unsafe_write(rebind_var[FieldT](UInt16(iv)))
+                            case == UInt8:
+                                if iv < 0 or iv > 255:
+                                    raise Error(
+                                        "Default integer out of UInt8 range."
+                                    )
+                                dst.unsafe_write(rebind_var[FieldT](UInt8(iv)))
+                            case _:
+                                comptime assert False, (
+                                    t"json_attr.default value type"
+                                    t" {reflect[ValT].name()} cannot initialize"
+                                    t" field '{reflect[T].field_names()[idx]}'"
+                                    t" of type {reflect[FieldT].name()}."
+                                )
                     elif ValT == Float64 and FieldT == Float32:
                         dst.unsafe_write(
                             rebind_var[FieldT](
@@ -563,7 +569,7 @@ def _write_field_default[
                             )
                         )
                     else:
-                        comptime assert False, String(
+                        comptime assert False, (
                             t"json_attr.default value type"
                             t" {reflect[ValT].name()} cannot initialize field"
                             t" '{reflect[T].field_names()[idx]}' of type"
@@ -571,9 +577,10 @@ def _write_field_default[
                         )
                     written = True
     else:
-        comptime assert conforms_to(FieldT, Defaultable), String(
+        comptime assert conforms_to(FieldT, Defaultable), (
             t"Field '{reflect[T].field_names()[idx]}' of {reflect[T].name()}"
             t" requires Defaultable or json_attr.default(...)."
         )
         comptime DefT = downcast[FieldT, Defaultable & Movable]
+        # SAFETY: `dst` points to uninitialized field storage.
         dst.unsafe_write(rebind_var[FieldT](DefT()))

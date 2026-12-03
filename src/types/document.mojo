@@ -1,7 +1,7 @@
 """Owning `JsonDocument` handle and single-pass `Mode.Eager` materializer."""
 
-from std.collections import List, Span
-from std.memory import Pointer, unsafe_memcpy
+from std.collections import ImmSpan, List, Span
+from std.memory import ImmPointer, Pointer, unsafe_memcpy
 from std.utils import Variant
 
 from ..mode import Mode
@@ -29,7 +29,7 @@ from .view import (
 
 
 def _materialize_eager(
-    data: Span[Byte, _], var tape: _ParsedTape
+    data: ImmSpan[Byte, _], var tape: _ParsedTape
 ) -> JsonDocument[Mode.Eager, ImmUntrackedOrigin]:
     """Single-pass materialization into owned arena & inline 64-bit scalar nodes.
 
@@ -51,8 +51,9 @@ def _materialize_eager(
         if node.kind == NodeKind.String:
             total_bytes += Int(node.len)
 
-    var arena = List[Byte](capacity=max(1, total_bytes))
-    arena.resize(unsafe_uninit_length=max(1, total_bytes))
+    # SAFETY: `arena` is written monotonically up to `arena_pos` and truncated
+    # to `arena_pos` before being stored in `_Store`.
+    var arena = List[Byte](unsafe_uninit_length=max(1, total_bytes))
     var arena_ptr = arena.unsafe_ptr()
     var arena_pos = 0
 
@@ -132,7 +133,7 @@ def _materialize_eager(
 
     var store = _Store(key_index^, arena^, array_slots^)
     return JsonDocument[Mode.Eager, ImmUntrackedOrigin](
-        Span[Byte, ImmUntrackedOrigin](), nodes^, store^, root_idx
+        ImmSpan[Byte, ImmUntrackedOrigin](), nodes^, store^, root_idx
     )
 
 
@@ -147,18 +148,18 @@ struct JsonDocument[
     values with no source lifetime dependency.
     """
 
-    var data: Span[Byte, Self.origin]
+    var data: ImmSpan[Byte, Self.origin]
     var nodes: List[Node]
     var store: _Store
     var root_idx: UInt32
 
     def __init__(
         out self,
-        data: Span[Byte, Self.origin],
+        data: ImmSpan[Byte, Self.origin],
         var nodes: List[Node],
         var store: _Store,
         root_idx: UInt32 = 0,
-    ):
+    ) __accesses(none Self.origin):
         self.data = data
         self.nodes = nodes^
         self.store = store^
@@ -167,7 +168,7 @@ struct JsonDocument[
     @inline(.always)
     def root(ref self) -> Json[ImmOrigin(origin_of(self)), Self.mode]:
         """Return the root `Json` value view."""
-        var doc_p: Pointer[Byte, ImmOrigin(origin_of(self))]
+        var doc_p: ImmPointer[Byte, ImmOrigin(origin_of(self))]
         comptime if case .Eager = Self.mode:
             doc_p = (
                 self.store.arena.unsafe_ptr()

@@ -5,7 +5,7 @@ from std.builtin.enum_like import EnumLike
 from std.builtin.rebind import downcast
 from std.builtin.tuple import __TupleLike
 from std.builtin.variadics import TypeList, _MLIR
-from std.collections import Array, Dict, List, Set, Span
+from std.collections import Array, Dict, ImmSpan, List, Set, Span
 from std.memory import ImmPointer, MaybeUninit, Pointer
 from std.os import abort
 from std.utils import Variant
@@ -77,13 +77,10 @@ comptime KindPayload[id: Int, o: ImmOrigin, m: Mode] = TypeList.of[
 
 struct JsonIter[
     origin: ImmOrigin,
-    mode: Mode = Mode.Strict,
+    mode: Mode = .Strict,
 ](
-    Copyable,
-    ImplicitlyCopyable,
     Iterable,
     Iterator,
-    Movable,
     Sized,
     TrivialRegisterPassable,
 ):
@@ -95,21 +92,21 @@ struct JsonIter[
         iterable_mut: Bool, //, iterable_origin: Origin[mut=iterable_mut]
     ]: Iterator = Self
 
-    var doc_ptr: Pointer[Byte, Self.origin]
-    var nodes_ptr: Pointer[Node, Self.origin]
-    var store_ptr: Pointer[_Store, Self.origin]
+    var doc_ptr: ImmPointer[Byte, Self.origin]
+    var nodes_ptr: ImmPointer[Node, Self.origin]
+    var store_ptr: ImmPointer[_Store, Self.origin]
     var curr_idx: UInt32
     var remaining: UInt32
 
     @inline(.always)
     def __init__(
         out self,
-        doc_ptr: Pointer[Byte, Self.origin],
-        nodes_ptr: Pointer[Node, Self.origin],
-        store_ptr: Pointer[_Store, Self.origin],
+        doc_ptr: ImmPointer[Byte, Self.origin],
+        nodes_ptr: ImmPointer[Node, Self.origin],
+        store_ptr: ImmPointer[_Store, Self.origin],
         curr_idx: UInt32,
         remaining: UInt32,
-    ):
+    ) __accesses(none Self.origin):
         self.doc_ptr = doc_ptr
         self.nodes_ptr = nodes_ptr
         self.store_ptr = store_ptr
@@ -117,15 +114,15 @@ struct JsonIter[
         self.remaining = remaining
 
     @inline(.always)
-    def __iter__(self) -> Self:
+    def __iter__(self) -> Self __accesses(none Self.origin):
         return self
 
     @inline(.always)
-    def __len__(self) -> Int:
+    def __len__(self) -> Int __accesses(none Self.origin):
         return Int(self.remaining)
 
     @inline(.always)
-    def __has_next__(self) -> Bool:
+    def __has_next__(self) -> Bool __accesses(none Self.origin):
         return self.curr_idx != NO_NODE
 
     @inline(.always)
@@ -142,13 +139,10 @@ struct JsonIter[
 
 struct JsonItemIter[
     origin: ImmOrigin,
-    mode: Mode = Mode.Strict,
+    mode: Mode = .Strict,
 ](
-    Copyable,
-    ImplicitlyCopyable,
     Iterable,
     Iterator,
-    Movable,
     Sized,
     TrivialRegisterPassable,
 ):
@@ -163,19 +157,21 @@ struct JsonItemIter[
     var inner: JsonIter[Self.origin, Self.mode]
 
     @inline(.always)
-    def __init__(out self, inner: JsonIter[Self.origin, Self.mode]):
+    def __init__(
+        out self, inner: JsonIter[Self.origin, Self.mode]
+    ) __accesses(none Self.origin):
         self.inner = inner
 
     @inline(.always)
-    def __iter__(self) -> Self:
+    def __iter__(self) -> Self __accesses(none Self.origin):
         return self
 
     @inline(.always)
-    def __len__(self) -> Int:
-        return len(self.inner)
+    def __len__(self) -> Int __accesses(none Self.origin):
+        return self.inner.__len__()
 
     @inline(.always)
-    def __has_next__(self) -> Bool:
+    def __has_next__(self) -> Bool __accesses(none Self.origin):
         return self.inner.__has_next__()
 
     @inline(.always)
@@ -186,13 +182,10 @@ struct JsonItemIter[
 
 struct JsonKeyIter[
     origin: ImmOrigin,
-    mode: Mode = Mode.Strict,
+    mode: Mode = .Strict,
 ](
-    Copyable,
-    ImplicitlyCopyable,
     Iterable,
     Iterator,
-    Movable,
     Sized,
     TrivialRegisterPassable,
 ):
@@ -206,19 +199,21 @@ struct JsonKeyIter[
     var inner: JsonIter[Self.origin, Self.mode]
 
     @inline(.always)
-    def __init__(out self, inner: JsonIter[Self.origin, Self.mode]):
+    def __init__(
+        out self, inner: JsonIter[Self.origin, Self.mode]
+    ) __accesses(none Self.origin):
         self.inner = inner
 
     @inline(.always)
-    def __iter__(self) -> Self:
+    def __iter__(self) -> Self __accesses(none Self.origin):
         return self
 
     @inline(.always)
-    def __len__(self) -> Int:
-        return len(self.inner)
+    def __len__(self) -> Int __accesses(none Self.origin):
+        return self.inner.__len__()
 
     @inline(.always)
-    def __has_next__(self) -> Bool:
+    def __has_next__(self) -> Bool __accesses(none Self.origin):
         return self.inner.__has_next__()
 
     @inline(.always)
@@ -229,13 +224,10 @@ struct JsonKeyIter[
 
 struct JsonSpanItemIter[
     origin: ImmOrigin,
-    mode: Mode = Mode.Strict,
+    mode: Mode = .Strict,
 ](
-    Copyable,
-    ImplicitlyCopyable,
     Iterable,
     Iterator,
-    Movable,
     Sized,
     TrivialRegisterPassable,
 ):
@@ -252,19 +244,21 @@ struct JsonSpanItemIter[
     var inner: JsonIter[Self.origin, Self.mode]
 
     @inline(.always)
-    def __init__(out self, inner: JsonIter[Self.origin, Self.mode]):
+    def __init__(
+        out self, inner: JsonIter[Self.origin, Self.mode]
+    ) __accesses(none Self.origin):
         self.inner = inner
 
     @inline(.always)
-    def __iter__(self) -> Self:
+    def __iter__(self) -> Self __accesses(none Self.origin):
         return self
 
     @inline(.always)
-    def __len__(self) -> Int:
-        return len(self.inner)
+    def __len__(self) -> Int __accesses(none Self.origin):
+        return self.inner.__len__()
 
     @inline(.always)
-    def __has_next__(self) -> Bool:
+    def __has_next__(self) -> Bool __accesses(none Self.origin):
         return self.inner.__has_next__()
 
     @inline(.always)
@@ -274,11 +268,8 @@ struct JsonSpanItemIter[
 
 
 struct JsonStrItemIter[origin: ImmOrigin](
-    Copyable,
-    ImplicitlyCopyable,
     Iterable,
     Iterator,
-    Movable,
     Sized,
     TrivialRegisterPassable,
 ):
@@ -295,19 +286,21 @@ struct JsonStrItemIter[origin: ImmOrigin](
     var inner: JsonIter[Self.origin, Mode.Eager]
 
     @inline(.always)
-    def __init__(out self, inner: JsonIter[Self.origin, Mode.Eager]):
+    def __init__(
+        out self, inner: JsonIter[Self.origin, Mode.Eager]
+    ) __accesses(none Self.origin):
         self.inner = inner
 
     @inline(.always)
-    def __iter__(self) -> Self:
+    def __iter__(self) -> Self __accesses(none Self.origin):
         return self
 
     @inline(.always)
-    def __len__(self) -> Int:
-        return len(self.inner)
+    def __len__(self) -> Int __accesses(none Self.origin):
+        return self.inner.__len__()
 
     @inline(.always)
-    def __has_next__(self) -> Bool:
+    def __has_next__(self) -> Bool __accesses(none Self.origin):
         return self.inner.__has_next__()
 
     @inline(.always)
@@ -321,13 +314,10 @@ struct JsonStrItemIter[origin: ImmOrigin](
 
 struct Json[
     origin: ImmOrigin,
-    mode: Mode = Mode.Strict,
+    mode: Mode = .Strict,
 ](
     Boolable,
-    Copyable,
-    ImplicitlyCopyable,
     Iterable,
-    Movable,
     Sized,
     TrivialRegisterPassable,
     Writable,
@@ -344,26 +334,26 @@ struct Json[
         iterable_mut: Bool, //, iterable_origin: Origin[mut=iterable_mut]
     ]: Iterator = JsonIter[Self.origin, Self.mode]
 
-    var doc_ptr: Pointer[Byte, Self.origin]
-    var nodes_ptr: Pointer[Node, Self.origin]
-    var store_ptr: Pointer[_Store, Self.origin]
+    var doc_ptr: ImmPointer[Byte, Self.origin]
+    var nodes_ptr: ImmPointer[Node, Self.origin]
+    var store_ptr: ImmPointer[_Store, Self.origin]
     var node_idx: UInt32
 
     @inline(.always)
     def __init__(
         out self,
-        doc_ptr: Pointer[Byte, Self.origin],
-        nodes_ptr: Pointer[Node, Self.origin],
-        store_ptr: Pointer[_Store, Self.origin],
+        doc_ptr: ImmPointer[Byte, Self.origin],
+        nodes_ptr: ImmPointer[Node, Self.origin],
+        store_ptr: ImmPointer[_Store, Self.origin],
         node_idx: UInt32,
-    ):
+    ) __accesses(none Self.origin):
         self.doc_ptr = doc_ptr
         self.nodes_ptr = nodes_ptr
         self.store_ptr = store_ptr
         self.node_idx = node_idx
 
     @inline(.always)
-    def _missing(self) -> Self:
+    def _missing(self) -> Self __accesses(none Self.origin):
         return Self(self.doc_ptr, self.nodes_ptr, self.store_ptr, NO_NODE)
 
     @inline(.always)
@@ -371,9 +361,9 @@ struct Json[
         return self.nodes_ptr[unsafe_offset=Int(self.node_idx)]
 
     @inline(.always)
-    def _raw_bytes(self) -> Span[Byte, Self.origin]:
+    def _raw_bytes(self) -> ImmSpan[Byte, Self.origin]:
         ref n = self._node()
-        return Span[Byte, Self.origin](
+        return ImmSpan[Byte, Self.origin](
             unsafe_ptr=self.doc_ptr.unsafe_offset(Int(n.start)),
             length=Int(n.len),
         )
@@ -381,7 +371,7 @@ struct Json[
     # --- Inspection ---
 
     @inline(.always)
-    def is_missing(self) -> Bool:
+    def is_missing(self) -> Bool __accesses(none Self.origin):
         return self.node_idx == NO_NODE
 
     @inline(.always)
@@ -389,7 +379,7 @@ struct Json[
         return not self.is_missing() and self._node().kind == NodeKind.Null
 
     @inline(.always)
-    def __bool__(self) -> Bool:
+    def __bool__(self) -> Bool __accesses(none Self.origin):
         return self.node_idx != NO_NODE
 
     @inline(.always)
@@ -430,7 +420,7 @@ struct Json[
     # --- Navigation (O(1) lookup, missing-chain propagation) ---
 
     @inline(.always)
-    def _find_key_idx(self, key: Span[Byte, _]) -> UInt32:
+    def _find_key_idx(self, key: ImmSpan[Byte, _]) -> UInt32:
         if self.node_idx == NO_NODE:
             return NO_NODE
         if self._node().kind != NodeKind.Object:
@@ -665,7 +655,7 @@ struct Json[
         if self.node_idx == NO_NODE:
             return None
         ref n = self._node()
-        var raw = Span[Byte, Self.origin](
+        var raw = ImmSpan[Byte, Self.origin](
             unsafe_ptr=self.doc_ptr.unsafe_offset(Int(n.key_start)),
             length=Int(n.key_len),
         )
@@ -682,7 +672,7 @@ struct Json[
         """Zero-copy borrowed key span in `Mode.Eager`."""
         ref n = self._node()
         return StringSpan[Self.origin](
-            unsafe_from_utf8=Span[Byte, Self.origin](
+            unsafe_from_utf8=ImmSpan[Byte, Self.origin](
                 unsafe_ptr=self.doc_ptr.unsafe_offset(Int(n.key_start)),
                 length=Int(n.key_len),
             )
@@ -1006,106 +996,110 @@ struct Json[
         comptime r = reflect[T]
         comptime bname = r.base_name()
 
-        comptime if T == Bool:
-            if (
-                self.node_idx == NO_NODE
-                or self._node().kind != NodeKind.Boolean
-            ):
-                raise _format_leaf_error[Self.mode](
-                    self.doc_ptr,
-                    self.nodes_ptr,
-                    self.node_idx,
-                    "Expected JSON boolean.",
-                )
-            return rebind_var[T](self._node().has_flag(NodeFlags.BOOL_TRUE))
-        elif T == Int:
-            return rebind_var[T](Int(self._take_int64()))
-        elif T == Int64:
-            return rebind_var[T](self._take_int64())
-        elif T == Int32:
-            var v = self._take_int64()
-            if v < -2147483648 or v > 2147483647:
-                raise _format_leaf_error[Self.mode](
-                    self.doc_ptr,
-                    self.nodes_ptr,
-                    self.node_idx,
-                    "JSON integer out of Int32 range.",
-                )
-            return rebind_var[T](Int32(v))
-        elif T == Int16:
-            var v = self._take_int64()
-            if v < -32768 or v > 32767:
-                raise _format_leaf_error[Self.mode](
-                    self.doc_ptr,
-                    self.nodes_ptr,
-                    self.node_idx,
-                    "JSON integer out of Int16 range.",
-                )
-            return rebind_var[T](Int16(v))
-        elif T == Int8:
-            var v = self._take_int64()
-            if v < -128 or v > 127:
-                raise _format_leaf_error[Self.mode](
-                    self.doc_ptr,
-                    self.nodes_ptr,
-                    self.node_idx,
-                    "JSON integer out of Int8 range.",
-                )
-            return rebind_var[T](Int8(v))
-        elif T == UInt:
-            return rebind_var[T](UInt(self._take_uint64()))
-        elif T == UInt64:
-            return rebind_var[T](self._take_uint64())
-        elif T == UInt32:
-            var v = self._take_uint64()
-            if v > 4294967295:
-                raise _format_leaf_error[Self.mode](
-                    self.doc_ptr,
-                    self.nodes_ptr,
-                    self.node_idx,
-                    "JSON integer out of UInt32 range.",
-                )
-            return rebind_var[T](UInt32(v))
-        elif T == UInt16:
-            var v = self._take_uint64()
-            if v > 65535:
-                raise _format_leaf_error[Self.mode](
-                    self.doc_ptr,
-                    self.nodes_ptr,
-                    self.node_idx,
-                    "JSON integer out of UInt16 range.",
-                )
-            return rebind_var[T](UInt16(v))
-        elif T == UInt8:
-            var v = self._take_uint64()
-            if v > 255:
-                raise _format_leaf_error[Self.mode](
-                    self.doc_ptr,
-                    self.nodes_ptr,
-                    self.node_idx,
-                    "JSON integer out of UInt8 range.",
-                )
-            return rebind_var[T](UInt8(v))
-        elif T == Float64:
-            return rebind_var[T](self._take_float64())
-        elif T == Float32:
-            return rebind_var[T](Float32(self._take_float64()))
-        elif T == String:
-            var s = self._take_string()
-            return rebind_var[T](s^)
-        elif T == StringSpan[Self.origin]:
-            guard case .some(sp) = self.string_span() else:
-                raise _format_leaf_error[Self.mode](
-                    self.doc_ptr,
-                    self.nodes_ptr,
-                    self.node_idx,
-                    (
-                        "Cannot borrow zero-copy StringSpan (missing,"
-                        " non-string, or escaped lazy string)."
-                    ),
-                )
-            return rebind_var[T](sp)
-        elif bname == "Optional":
+        comptime match T:
+            case == Bool:
+                if (
+                    self.node_idx == NO_NODE
+                    or self._node().kind != NodeKind.Boolean
+                ):
+                    raise _format_leaf_error[Self.mode](
+                        self.doc_ptr,
+                        self.nodes_ptr,
+                        self.node_idx,
+                        "Expected JSON boolean.",
+                    )
+                return rebind_var[T](self._node().has_flag(NodeFlags.BOOL_TRUE))
+            case == Int:
+                return rebind_var[T](Int(self._take_int64()))
+            case == Int64:
+                return rebind_var[T](self._take_int64())
+            case == Int32:
+                var v = self._take_int64()
+                if v < -2147483648 or v > 2147483647:
+                    raise _format_leaf_error[Self.mode](
+                        self.doc_ptr,
+                        self.nodes_ptr,
+                        self.node_idx,
+                        "JSON integer out of Int32 range.",
+                    )
+                return rebind_var[T](Int32(v))
+            case == Int16:
+                var v = self._take_int64()
+                if v < -32768 or v > 32767:
+                    raise _format_leaf_error[Self.mode](
+                        self.doc_ptr,
+                        self.nodes_ptr,
+                        self.node_idx,
+                        "JSON integer out of Int16 range.",
+                    )
+                return rebind_var[T](Int16(v))
+            case == Int8:
+                var v = self._take_int64()
+                if v < -128 or v > 127:
+                    raise _format_leaf_error[Self.mode](
+                        self.doc_ptr,
+                        self.nodes_ptr,
+                        self.node_idx,
+                        "JSON integer out of Int8 range.",
+                    )
+                return rebind_var[T](Int8(v))
+            case == UInt:
+                return rebind_var[T](UInt(self._take_uint64()))
+            case == UInt64:
+                return rebind_var[T](self._take_uint64())
+            case == UInt32:
+                var v = self._take_uint64()
+                if v > 4294967295:
+                    raise _format_leaf_error[Self.mode](
+                        self.doc_ptr,
+                        self.nodes_ptr,
+                        self.node_idx,
+                        "JSON integer out of UInt32 range.",
+                    )
+                return rebind_var[T](UInt32(v))
+            case == UInt16:
+                var v = self._take_uint64()
+                if v > 65535:
+                    raise _format_leaf_error[Self.mode](
+                        self.doc_ptr,
+                        self.nodes_ptr,
+                        self.node_idx,
+                        "JSON integer out of UInt16 range.",
+                    )
+                return rebind_var[T](UInt16(v))
+            case == UInt8:
+                var v = self._take_uint64()
+                if v > 255:
+                    raise _format_leaf_error[Self.mode](
+                        self.doc_ptr,
+                        self.nodes_ptr,
+                        self.node_idx,
+                        "JSON integer out of UInt8 range.",
+                    )
+                return rebind_var[T](UInt8(v))
+            case == Float64:
+                return rebind_var[T](self._take_float64())
+            case == Float32:
+                return rebind_var[T](Float32(self._take_float64()))
+            case == String:
+                var s = self._take_string()
+                return rebind_var[T](s^)
+            case == StringSpan[Self.origin]:
+                guard case .some(sp) = self.string_span() else:
+                    raise _format_leaf_error[Self.mode](
+                        self.doc_ptr,
+                        self.nodes_ptr,
+                        self.node_idx,
+                        (
+                            "Cannot borrow zero-copy StringSpan (missing,"
+                            " non-string, or escaped lazy string)."
+                        ),
+                    )
+                return rebind_var[T](sp)
+            case _:
+                pass
+
+        comptime if bname == "Optional":
             comptime assert conforms_to(T, EnumLike)
             comptime Case1 = TypeList[
                 Trait=AnyType, downcast[T, EnumLike]._enum_case_types
@@ -1130,12 +1124,12 @@ struct Json[
                     self.node_idx,
                     "Expected JSON array.",
                 )
-            comptime assert conforms_to(T, Iterable)
-            comptime RawElem = downcast[T, Iterable].IteratorType[
-                origin_of()
-            ].Element
-            comptime assert conforms_to(RawElem, Copyable & Deinitable)
-            comptime Elem = downcast[RawElem, Copyable & Deinitable]
+            comptime assert conforms_to(T, IterableOwned)
+            comptime RawElem = downcast[
+                T, IterableOwned
+            ].IteratorOwnedType.Element
+            comptime assert conforms_to(RawElem, Movable & Deinitable)
+            comptime Elem = downcast[RawElem, Movable & Deinitable]
             var out = List[Elem](capacity=len(self))
             var idx = 0
             for child in self:
@@ -1153,12 +1147,12 @@ struct Json[
                     self.node_idx,
                     "Expected JSON array.",
                 )
-            comptime assert conforms_to(T, Iterable)
-            comptime RawElem = downcast[T, Iterable].IteratorType[
-                origin_of()
-            ].Element
-            comptime assert conforms_to(RawElem, Copyable & Deinitable)
-            comptime Elem = downcast[RawElem, Copyable & Deinitable]
+            comptime assert conforms_to(T, IterableOwned)
+            comptime RawElem = downcast[
+                T, IterableOwned
+            ].IteratorOwnedType.Element
+            comptime assert conforms_to(RawElem, Movable & Deinitable)
+            comptime Elem = downcast[RawElem, Movable & Deinitable]
             comptime N = _static_len[T]()
             if len(self) != N:
                 raise _format_leaf_error[Self.mode](
@@ -1434,9 +1428,9 @@ struct Json[
         elif r.is_struct():
             return self._take_struct[T]()
         else:
-            comptime assert False, String(
-                t"Json.take: unsupported target type '{r.name()}'"
-            )
+            comptime assert (
+                False
+            ), t"Json.take: unsupported target type '{r.name()}'"
 
     def try_take[T: Movable & Deinitable](self) -> Result[T]:
         """Non-raising `take[T]()` returning `Result[T]`."""
@@ -1470,12 +1464,9 @@ struct Json[
 
 struct JsonObject[
     origin: ImmOrigin,
-    mode: Mode = Mode.Strict,
+    mode: Mode = .Strict,
 ](
-    Copyable,
-    ImplicitlyCopyable,
     Iterable,
-    Movable,
     Sized,
     TrivialRegisterPassable,
     Writable,
@@ -1490,7 +1481,9 @@ struct JsonObject[
     var view: Json[Self.origin, Self.mode]
 
     @inline(.always)
-    def __init__(out self, view: Json[Self.origin, Self.mode]):
+    def __init__(
+        out self, view: Json[Self.origin, Self.mode]
+    ) __accesses(none Self.origin):
         self.view = view
 
     @inline(.always)
@@ -1537,12 +1530,9 @@ struct JsonObject[
 
 struct JsonArray[
     origin: ImmOrigin,
-    mode: Mode = Mode.Strict,
+    mode: Mode = .Strict,
 ](
-    Copyable,
-    ImplicitlyCopyable,
     Iterable,
-    Movable,
     Sized,
     TrivialRegisterPassable,
     Writable,
@@ -1557,7 +1547,9 @@ struct JsonArray[
     var view: Json[Self.origin, Self.mode]
 
     @inline(.always)
-    def __init__(out self, view: Json[Self.origin, Self.mode]):
+    def __init__(
+        out self, view: Json[Self.origin, Self.mode]
+    ) __accesses(none Self.origin):
         self.view = view
 
     @inline(.always)

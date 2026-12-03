@@ -5,9 +5,7 @@ from std.os import abort
 
 
 @fieldwise_init
-struct ScalarResult[T: TrivialRegisterPassable](
-    Copyable, ImplicitlyCopyable, Movable, TrivialRegisterPassable
-):
+struct ScalarResult[T: TrivialRegisterPassable](TrivialRegisterPassable):
     """Lightweight register-passable result wrapper for scalar decoders."""
 
     var _val: Self.T
@@ -46,7 +44,10 @@ struct ScalarResult[T: TrivialRegisterPassable](
 
 
 __union Result[T: Movable, E: Movable & Writable & Deinitable = Error](
-    not Deinitable
+    not Deinitable else (
+        "Result must be consumed via take(), unwrap_value(), forget(), or"
+        " pattern matching"
+    ),
 ):
     """Explicitly consumed result type returned by non-raising and `comptime` APIs.
     """
@@ -73,6 +74,7 @@ __union Result[T: Movable, E: Movable & Writable & Deinitable = Error](
     @inline(.always)
     def unsafe_take_value(deinit self, out o: Self.T):
         """Take the `Ok` payload. Caller must verify the variant is `.Ok`."""
+        # SAFETY: Caller verified the active variant is `.Ok` (discriminant 1).
         o = Pointer(
             to=self._unsafe_get_enum_payload[1]()[0]
         ).unsafe_take_pointee()
@@ -81,6 +83,7 @@ __union Result[T: Movable, E: Movable & Writable & Deinitable = Error](
     @inline(.always)
     def unsafe_take_error(deinit self, out o: Self.E):
         """Take the `Err` payload. Caller must verify the variant is `.Err`."""
+        # SAFETY: Caller verified the active variant is `.Err` (discriminant 0).
         o = Pointer(
             to=self._unsafe_get_enum_payload[0]()[0]
         ).unsafe_take_pointee()

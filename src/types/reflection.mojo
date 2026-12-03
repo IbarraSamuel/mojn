@@ -5,7 +5,7 @@ from std.builtin.enum_like import EnumLike
 from std.builtin.rebind import downcast
 from std.builtin.tuple import __TupleLike
 from std.builtin.variadics import TypeList, _MLIR
-from std.collections import Array
+from std.collections import Array, ImmSpan
 from std.memory import ImmPointer, MaybeUninit, MutPointer, Pointer
 from std.utils import Variant
 
@@ -167,17 +167,16 @@ def _destroy_partial_array[
 def _struct_has_flattened_dict[T: AnyType]() -> Bool:
     comptime r = reflect[T]
     comptime types = r.field_types()
-    var found = False
     comptime for fi in range(r.field_count()):
         comptime if not _field_is_skipped[T, fi]() and _field_is_flattened[
             T, fi
         ]():
             comptime if reflect[types[fi]].base_name() == "Dict":
-                found = True
-    return found
+                return True
+    return False
 
 
-def _struct_claims_key_bytes[T: AnyType](k_bytes: Span[Byte, _]) -> Bool:
+def _struct_claims_key_bytes[T: AnyType](k_bytes: ImmSpan[Byte, _]) -> Bool:
     """Return True if `k_bytes` matches any non-skipped direct or flattened-struct field/alias of `T`.
     """
     comptime r = reflect[T]
@@ -241,12 +240,12 @@ def _format_leaf_error[
     msg: StringSpan,
 ) -> Error:
     comptime if case .Eager = mode:
-        return Error(String(t"{_JSON_ERR_PREFIX}$: {msg}"))
+        return Error(t"{_JSON_ERR_PREFIX}$: {msg}")
     else:
         var line, col = _compute_node_line_col(doc_ptr, nodes_ptr, node_idx)
         if line > 0:
-            return Error(String(t"{_JSON_ERR_PREFIX}$ ({line}:{col}): {msg}"))
-        return Error(String(t"{_JSON_ERR_PREFIX}$: {msg}"))
+            return Error(t"{_JSON_ERR_PREFIX}$ ({line}:{col}): {msg}")
+        return Error(t"{_JSON_ERR_PREFIX}$: {msg}")
 
 
 @inline(.never)
@@ -256,18 +255,12 @@ def _wrap_field_error(err: Error, field_name: StaticString) -> Error:
     if s.startswith(prefix):
         var rest = s[byte = prefix.byte_length() :]
         if rest.startswith("$."):
-            return Error(
-                String(t"{_JSON_ERR_PREFIX}$.{field_name}.{rest[byte=2:]}")
-            )
+            return Error(t"{_JSON_ERR_PREFIX}$.{field_name}.{rest[byte=2:]}")
         if rest.startswith("$["):
-            return Error(
-                String(t"{_JSON_ERR_PREFIX}$.{field_name}{rest[byte=1:]}")
-            )
+            return Error(t"{_JSON_ERR_PREFIX}$.{field_name}{rest[byte=1:]}")
         if rest.startswith("$"):
-            return Error(
-                String(t"{_JSON_ERR_PREFIX}$.{field_name}{rest[byte=1:]}")
-            )
-    return Error(String(t"{_JSON_ERR_PREFIX}$.{field_name}: {s}"))
+            return Error(t"{_JSON_ERR_PREFIX}$.{field_name}{rest[byte=1:]}")
+    return Error(t"{_JSON_ERR_PREFIX}$.{field_name}: {s}")
 
 
 @inline(.never)
@@ -277,12 +270,12 @@ def _wrap_key_error(err: Error, key: StringSpan) -> Error:
     if s.startswith(prefix):
         var rest = s[byte = prefix.byte_length() :]
         if rest.startswith("$."):
-            return Error(String(t"{_JSON_ERR_PREFIX}$.{key}.{rest[byte=2:]}"))
+            return Error(t"{_JSON_ERR_PREFIX}$.{key}.{rest[byte=2:]}")
         if rest.startswith("$["):
-            return Error(String(t"{_JSON_ERR_PREFIX}$.{key}{rest[byte=1:]}"))
+            return Error(t"{_JSON_ERR_PREFIX}$.{key}{rest[byte=1:]}")
         if rest.startswith("$"):
-            return Error(String(t"{_JSON_ERR_PREFIX}$.{key}{rest[byte=1:]}"))
-    return Error(String(t"{_JSON_ERR_PREFIX}$.{key}: {s}"))
+            return Error(t"{_JSON_ERR_PREFIX}$.{key}{rest[byte=1:]}")
+    return Error(t"{_JSON_ERR_PREFIX}$.{key}: {s}")
 
 
 @inline(.never)
@@ -292,5 +285,5 @@ def _wrap_index_error(err: Error, index: Int) -> Error:
     if s.startswith(prefix):
         var rest = s[byte = prefix.byte_length() :]
         if rest.startswith("$"):
-            return Error(String(t"{_JSON_ERR_PREFIX}$[{index}]{rest[byte=1:]}"))
-    return Error(String(t"{_JSON_ERR_PREFIX}$[{index}]: {s}"))
+            return Error(t"{_JSON_ERR_PREFIX}$[{index}]{rest[byte=1:]}")
+    return Error(t"{_JSON_ERR_PREFIX}$[{index}]: {s}")

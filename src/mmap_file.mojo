@@ -1,8 +1,8 @@
 """Read-only, memory-mapped file access for zero-copy JSON file parsing."""
 
-from std.collections import Span
+from std.collections import ImmSpan
 from std.ffi import c_int, c_size_t, external_call
-from std.memory import Pointer
+from std.memory import ImmPointer, MutPointer, Pointer
 from std.os import PathLike as StdPathLike, SEEK_END
 from std.sys._libc_errno import get_errno
 
@@ -51,14 +51,16 @@ struct MappedFile(Movable, Sized):
     def __len__(self) -> Int:
         return self.length
 
-    def bytes(self) -> Span[Byte, origin_of(self)]:
+    def bytes(self) -> ImmSpan[Byte, origin_of(self)]:
         """Return a zero-copy view of the mapped bytes."""
         if self.length == 0:
-            return Span[Byte, origin_of(self)]()
-        var pointer = Pointer[Byte, ImmUntrackedOrigin](
+            return ImmSpan[Byte, origin_of(self)]()
+        # SAFETY: `self.address` is a valid read-only `mmap` region of
+        # `self.length` bytes alive until `self.close()` or `__deinit__`.
+        var pointer = ImmPointer[Byte, ImmUntrackedOrigin](
             unsafe_from_address=self.address
         ).unsafe_origin_cast[origin_of(self)]()
-        return Span[Byte, origin_of(self)](
+        return ImmSpan[Byte, origin_of(self)](
             unsafe_ptr=pointer, length=self.length
         )
 
@@ -71,8 +73,12 @@ struct MappedFile(Movable, Sized):
         if self.address == 0:
             return
 
+        # SAFETY: `self.address` and `self.length` came from `mmap` and have
+        # not yet been unmapped.
         var result = external_call["munmap", c_int](
-            Pointer[Byte, MutUntrackedOrigin](unsafe_from_address=self.address),
+            MutPointer[Byte, MutUntrackedOrigin](
+                unsafe_from_address=self.address
+            ),
             c_size_t(self.length),
         )
         if result < 0:

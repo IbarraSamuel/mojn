@@ -7,9 +7,7 @@ comptime NO_NODE: UInt32 = 0xFFFFFFFF
 
 
 @fieldwise_init
-struct NodeKind(
-    EnumLike, Equatable, ImplicitlyCopyable, TrivialRegisterPassable
-):
+struct NodeKind(EnumLike, Equatable, TrivialRegisterPassable):
     """Type tag identifying the JSON value stored on the tape."""
 
     var _value: UInt8
@@ -75,7 +73,7 @@ struct NodeFlags:
     comptime INDEXED: UInt8 = 1 << 7
 
 
-struct Node(Copyable, Movable, TrivialRegisterPassable):
+struct Node(TrivialRegisterPassable):
     """Contiguous 32-byte tape node representing a parsed JSON value or container.
 
     Nodes form an intrusive tree over the tape via `first_child`, `last_child`,
@@ -99,7 +97,7 @@ struct Node(Copyable, Movable, TrivialRegisterPassable):
     @inline(.always)
     def __init__(
         out self,
-        kind: NodeKind = NodeKind.Empty,
+        kind: NodeKind = .Empty,
         flags: UInt8 = 0,
         key_flags: UInt8 = 0,
         key_tag: UInt8 = 0,
@@ -149,7 +147,7 @@ struct Node(Copyable, Movable, TrivialRegisterPassable):
         return UInt64(self.start) | (UInt64(self.len) << 32)
 
 
-struct KeySeg(Copyable, Movable, TrivialRegisterPassable):
+struct KeySeg(TrivialRegisterPassable):
     """Borrowed object key slice with offset, length, first byte tag, and escape flag.
     """
 

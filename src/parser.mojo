@@ -1,6 +1,6 @@
 """Top-level JSON parsing entry points (`parse_json`, `try_parse_json`, `JsonParser`, `parse_json_file`)."""
 
-from std.collections import List, Span
+from std.collections import ImmSpan, List
 from std.os import PathLike as StdPathLike
 from std.utils import Variant
 
@@ -24,10 +24,10 @@ from .types.view import (
 
 
 def try_parse_json[
-    mode: Mode = Mode.Strict,
+    mode: Mode = .Strict,
     *,
     index_keys: Bool = True,
-](data: Span[Byte, _]) -> Result[JsonDocument[mode, data.origin]] where (
+](data: ImmSpan[Byte, _]) -> Result[JsonDocument[mode, data.origin]] where (
     mode != Mode.Eager
 ):
     """Parse JSON bytes into a lazy `JsonDocument` borrowing `data`, returning `Result`.
@@ -50,7 +50,7 @@ def try_parse_json[
     mode: Mode,
     *,
     index_keys: Bool = True,
-](data: Span[Byte, _]) -> Result[
+](data: ImmSpan[Byte, _]) -> Result[
     JsonDocument[Mode.Eager, ImmUntrackedOrigin]
 ] where (mode == Mode.Eager):
     """Parse JSON bytes strictly and materialize an owned `Mode.Eager` document in one pass.
@@ -64,13 +64,13 @@ def try_parse_json[
     var store = _Store(key_index^, arena^, array_slots^)
     return .Ok(
         JsonDocument[Mode.Eager, ImmUntrackedOrigin](
-            Span[Byte, ImmUntrackedOrigin](), nodes^, store^, root_idx
+            ImmSpan[Byte, ImmUntrackedOrigin](), nodes^, store^, root_idx
         )
     )
 
 
 def try_parse_json[
-    mode: Mode = Mode.Strict,
+    mode: Mode = .Strict,
     *,
     index_keys: Bool = True,
 ](src: StringSpan) -> Result[JsonDocument[mode, src.origin]] where (
@@ -94,10 +94,10 @@ def try_parse_json[
 
 @inline(.always)
 def parse_json[
-    mode: Mode = Mode.Strict,
+    mode: Mode = .Strict,
     *,
     index_keys: Bool = True,
-](data: Span[Byte, _]) raises -> JsonDocument[mode, data.origin] where (
+](data: ImmSpan[Byte, _]) raises -> JsonDocument[mode, data.origin] where (
     mode != Mode.Eager
 ):
     """Parse RFC 8259 JSON bytes into a lazy `JsonDocument[mode]`."""
@@ -109,7 +109,7 @@ def parse_json[
     mode: Mode,
     *,
     index_keys: Bool = True,
-](data: Span[Byte, _]) raises -> JsonDocument[
+](data: ImmSpan[Byte, _]) raises -> JsonDocument[
     Mode.Eager, ImmUntrackedOrigin
 ] where (mode == Mode.Eager):
     """Parse RFC 8259 JSON bytes strictly into an owned `JsonDocument[Mode.Eager]`.
@@ -119,7 +119,7 @@ def parse_json[
 
 @inline(.always)
 def parse_json[
-    mode: Mode = Mode.Strict,
+    mode: Mode = .Strict,
     *,
     index_keys: Bool = True,
 ](src: StringSpan) raises -> JsonDocument[mode, src.origin] where (
@@ -160,10 +160,10 @@ struct JsonParser(Movable):
         self._backslashes = List[UInt32]()
 
     def parse[
-        mode: Mode = Mode.Strict,
+        mode: Mode = .Strict,
         *,
         index_keys: Bool = True,
-    ](mut self, data: Span[Byte, _]) raises -> JsonDocument[
+    ](mut self, data: ImmSpan[Byte, _]) raises -> JsonDocument[
         mode, data.origin
     ] where (mode != Mode.Eager):
         comptime strict = mode != Mode.Trusted
@@ -178,7 +178,7 @@ struct JsonParser(Movable):
         mode: Mode,
         *,
         index_keys: Bool = True,
-    ](mut self, data: Span[Byte, _]) raises -> JsonDocument[
+    ](mut self, data: ImmSpan[Byte, _]) raises -> JsonDocument[
         Mode.Eager, ImmUntrackedOrigin
     ] where (mode == Mode.Eager):
         var tape = parse_tape_with_workspace[True, True, index_keys, False](
@@ -187,11 +187,11 @@ struct JsonParser(Movable):
         var nodes, key_index, arena, array_slots, root_idx = tape^.into_parts()
         var store = _Store(key_index^, arena^, array_slots^)
         return JsonDocument[Mode.Eager, ImmUntrackedOrigin](
-            Span[Byte, ImmUntrackedOrigin](), nodes^, store^, root_idx
+            ImmSpan[Byte, ImmUntrackedOrigin](), nodes^, store^, root_idx
         )
 
     def parse[
-        mode: Mode = Mode.Strict,
+        mode: Mode = .Strict,
         *,
         index_keys: Bool = True,
     ](mut self, src: StringSpan) raises -> JsonDocument[
@@ -209,7 +209,7 @@ struct JsonParser(Movable):
         return self.parse[Mode.Eager, index_keys=index_keys](src.as_bytes())
 
     def parse_padded[
-        mode: Mode = Mode.Strict,
+        mode: Mode = .Strict,
         *,
         index_keys: Bool = True,
     ](mut self, ref padded: PaddedJson) raises -> JsonDocument[
@@ -240,7 +240,7 @@ struct JsonParser(Movable):
         var nodes, key_index, arena, array_slots, root_idx = tape^.into_parts()
         var store = _Store(key_index^, arena^, array_slots^)
         return JsonDocument[Mode.Eager, ImmUntrackedOrigin](
-            Span[Byte, ImmUntrackedOrigin](), nodes^, store^, root_idx
+            ImmSpan[Byte, ImmUntrackedOrigin](), nodes^, store^, root_idx
         )
 
 
@@ -365,12 +365,14 @@ struct JsonFile[mode: Mode = Mode.Strict](Boolable, Movable, Sized, Writable):
 
 
 def parse_json_file[
-    mode: Mode = Mode.Strict, PathLike: StdPathLike = String
+    mode: Mode = .Strict, PathLike: StdPathLike = String
 ](path: PathLike) raises -> JsonFile[mode]:
     """Memory-map and parse a JSON file with zero copy (`Mode.Eager` unmaps immediately).
     """
     var mf = MappedFile(path)
-    var raw = Span[Byte, ImmUntrackedOrigin](
+    # SAFETY: In lazy modes `mf` is moved into `JsonFile._file` and declared
+    # after `doc`, so the mapping stays valid for the lifetime of `doc`.
+    var raw = ImmSpan[Byte, ImmUntrackedOrigin](
         unsafe_ptr=mf.bytes()
         .unsafe_ptr()
         .unsafe_origin_cast[ImmUntrackedOrigin](),
@@ -385,7 +387,7 @@ def parse_json_file[
         )
         var store = _Store(key_index^, arena^, array_slots^)
         var doc = JsonDocument[Mode.Eager, ImmUntrackedOrigin](
-            Span[Byte, ImmUntrackedOrigin](), nodes^, store^, root_idx
+            ImmSpan[Byte, ImmUntrackedOrigin](), nodes^, store^, root_idx
         )
         mf.close()
         return JsonFile[mode](

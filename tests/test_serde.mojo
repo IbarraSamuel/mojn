@@ -120,11 +120,11 @@ def test_struct_attrs_direct_and_tape() raises:
     assert_equal(round_trip, b1)
 
     # deny_unknown_fields rejects unknown keys on both paths
-    with assert_raises():
+    with assert_raises[Error]():
         _ = from_json[BrandRecord](
             '{"serialNumber":1,"displayName":"X","oops":9}'
         )
-    with assert_raises():
+    with assert_raises[Error]():
         _ = parse_json('{"serialNumber":1,"displayName":"X","oops":9}').take[
             BrandRecord
         ]()
@@ -281,15 +281,15 @@ def test_numeric_formatting_and_direct_edge_cases() raises:
     assert_equal(to_json(sp), '"hello \\"world\\""')
 
     # Strict single-pass integer grammar rejections in direct from_json
-    with assert_raises():
+    with assert_raises[Error]():
         _ = from_json[Int64]("01")
-    with assert_raises():
+    with assert_raises[Error]():
         _ = from_json[Int64]("1.0")
-    with assert_raises():
+    with assert_raises[Error]():
         _ = from_json[Int64]("1e2")
-    with assert_raises():
+    with assert_raises[Error]():
         _ = from_json[Int64]("9223372036854775808")
-    with assert_raises():
+    with assert_raises[Error]():
         _ = from_json[UInt64]("18446744073709551616")
 
 
@@ -347,7 +347,7 @@ def test_direct_unrolled_fast_path_and_borrowed_string_span() raises:
         '{"id":1,"name":"line1\\nline2","tag":"x","active":true}'
     )
     var esc_sp = StringSpan(esc_src)
-    with assert_raises():
+    with assert_raises[Error]():
         _ = from_json[BorrowedRec[esc_sp.origin]](esc_sp)
 
     # 2. Unrolled fast-path bail-out edge cases
@@ -376,11 +376,11 @@ def test_direct_unrolled_fast_path_and_borrowed_string_span() raises:
     assert_equal(with_extra, OptTailRec(3, "x", Optional[String](None), 1))
 
     # deny_unknown_fields rejects trailing extra field after full unrolled match
-    with assert_raises():
+    with assert_raises[Error]():
         _ = from_json[StrictPair]('{"a":1,"b":"ok","extra":true}')
 
     # Mid-fast-path type error cleanly destroys already-initialized String fields
-    with assert_raises():
+    with assert_raises[Error]():
         _ = from_json[OptTailRec]('{"id":1,"label":"owned_string","note":123}')
 
     # Long escaped string (> 512B) exercises stack-to-heap spill in fused unescaper
@@ -407,6 +407,12 @@ struct SharedPrefixWide(Copyable, Equatable, Movable, Writable):
     var f5_f: Bool
 
 
+@fieldwise_init
+struct MoveOnlyRecord(Movable):
+    var id: Int64
+    var label: String
+
+
 def test_shared_prefix_ooo_u16_phash() raises:
     # All 6 fields share first byte 'f' -> exercises `_build_u16_phash` out-of-order dispatch!
     var ooo = (
@@ -415,6 +421,31 @@ def test_shared_prefix_ooo_u16_phash() raises:
     )
     var rec = from_json[SharedPrefixWide](ooo)
     assert_equal(rec, SharedPrefixWide(5, 10, 20, 30, "hello\nworld", True))
+
+
+def test_move_only_containers_serde() raises:
+    var raw = '[{"id":1,"label":"alpha"},{"id":2,"label":"beta"}]'
+
+    var direct_list = from_json[List[MoveOnlyRecord]](raw)
+    assert_equal(len(direct_list), 2)
+    assert_equal(direct_list[0].id, Int64(1))
+    assert_equal(direct_list[0].label, "alpha")
+    assert_equal(direct_list[1].id, Int64(2))
+    assert_equal(direct_list[1].label, "beta")
+    assert_equal(to_json(direct_list), raw)
+
+    var tape_list = parse_json(raw).take[List[MoveOnlyRecord]]()
+    assert_equal(len(tape_list), 2)
+    assert_equal(tape_list[1].label, "beta")
+
+    var direct_arr = from_json[Array[MoveOnlyRecord, 2]](raw)
+    assert_equal(direct_arr[0].id, Int64(1))
+    assert_equal(direct_arr[1].label, "beta")
+    assert_equal(to_json(direct_arr), raw)
+
+    var tape_arr = parse_json(raw).take[Array[MoveOnlyRecord, 2]]()
+    assert_equal(tape_arr[0].label, "alpha")
+    assert_equal(tape_arr[1].id, Int64(2))
 
 
 def main() raises:

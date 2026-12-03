@@ -1,6 +1,6 @@
 """Adaptive open-addressing hash index with zero-allocation small-object fast path."""
 
-from std.collections import Array, List, Span
+from std.collections import Array, ImmSpan, List, Span
 from std.memory import ImmPointer, Pointer, bitcast, unsafe_memset_zero
 
 from .decode import _decode_string_to_buf_impl, decode_string
@@ -15,12 +15,12 @@ comptime _HASH_SECRET1: UInt64 = 0xBF58476D1CE4E5B9
 
 @inline(.always)
 def _load_u64_unaligned(ptr: ImmPointer[Byte, _], offset: Int) -> UInt64:
-    return bitcast[DType.uint64, 1](ptr.unsafe_load[width=8](offset))
+    return bitcast[.uint64, 1](ptr.unsafe_load[width=8](offset))
 
 
 @inline(.always)
 def _load_u32_unaligned(ptr: ImmPointer[Byte, _], offset: Int) -> UInt32:
-    return bitcast[DType.uint32, 1](ptr.unsafe_load[width=4](offset))
+    return bitcast[.uint32, 1](ptr.unsafe_load[width=4](offset))
 
 
 @inline(.always)
@@ -94,7 +94,7 @@ def mix_parent_hash(key_hash: UInt32, parent: UInt32) -> UInt32:
 
 @inline(.never)
 def compute_escaped_key_hash(
-    raw_bytes: Span[Byte, _], mut scratch: String
+    raw_bytes: ImmSpan[Byte, _], mut scratch: String
 ) -> UInt32:
     """Decode an escaped key into `scratch` and return its logical hash."""
     var n = len(raw_bytes)
@@ -152,7 +152,7 @@ def keys_equal_slow(
     s2: UInt32,
     l2: UInt32,
     esc2: Bool,
-    doc_bytes: Span[Byte, _],
+    doc_bytes: ImmSpan[Byte, _],
 ) -> Bool:
     """Compare two key segments when at least one contains escape sequences."""
     var d_ptr = doc_bytes.unsafe_ptr()
@@ -202,7 +202,7 @@ def keys_equal_slow(
     return str1 == str2
 
 
-struct KeySlot(Copyable, Movable, TrivialRegisterPassable):
+struct KeySlot(TrivialRegisterPassable):
     """16-byte entry in the open-addressing key index hash table."""
 
     var parent: UInt32
@@ -259,8 +259,9 @@ struct KeyIndex(Movable):
             new_cap = old_cap << 1
 
         var new_mask = new_cap - 1
-        var new_slots = List[KeySlot](capacity=new_cap)
-        new_slots.resize(unsafe_uninit_length=new_cap)
+        # SAFETY: `unsafe_memset_zero` initializes all `new_cap` slots (`KeySlot`
+        # is `TrivialRegisterPassable` with all-zero representing an empty slot).
+        var new_slots = List[KeySlot](unsafe_uninit_length=new_cap)
         unsafe_memset_zero(new_slots.unsafe_ptr(), new_cap)
 
         if old_cap > 0:
@@ -287,7 +288,7 @@ struct KeyIndex(Movable):
         h: UInt32,
         klen_flags: UInt32,
         nodes_ptr: ImmPointer[Node, _],
-        doc_bytes: Span[Byte, _],
+        doc_bytes: ImmSpan[Byte, _],
     ):
         if self.count >= self.grow_at:
             self._init_or_grow(len(doc_bytes))
@@ -343,7 +344,7 @@ struct KeyIndex(Movable):
         seg: KeySeg,
         new_node_idx: UInt32,
         mut nodes: List[Node],
-        doc_bytes: Span[Byte, _],
+        doc_bytes: ImmSpan[Byte, _],
         mut esc_scratch: String,
     ):
         var doc_len = len(doc_bytes)
@@ -406,7 +407,7 @@ struct KeyIndex(Movable):
         seg: KeySeg,
         new_node_idx: UInt32,
         mut nodes: List[Node],
-        doc_bytes: Span[Byte, _],
+        doc_bytes: ImmSpan[Byte, _],
         mut esc_scratch: String,
     ):
         """Record `new_node_idx` under `parent`, promoting to O(1) hash when > `SMALL_OBJECT_LIMIT`.
@@ -442,7 +443,7 @@ struct KeyIndex(Movable):
     def find_by_bytes(
         self,
         parent: UInt32,
-        key: Span[Byte, _],
+        key: ImmSpan[Byte, _],
         nodes_ptr: ImmPointer[Node, _],
         doc_ptr: ImmPointer[Byte, _],
     ) -> UInt32:

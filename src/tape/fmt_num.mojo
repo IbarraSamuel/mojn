@@ -231,7 +231,7 @@ def _to_decimal_f64_fast(mut sig: UInt64, mut exp: Int):
             # Delegate rare shorter-interval round-up fallback to stdlib exact impl.
             var orig_sig = UInt64(0)
             var orig_exp = exp
-            _to_decimal[DType.float64](orig_sig, orig_exp)
+            _to_decimal[.float64](orig_sig, orig_exp)
             sig = orig_sig
             exp = orig_exp
             return
@@ -296,7 +296,7 @@ def _to_decimal_f64_fast(mut sig: UInt64, mut exp: Int):
 def format_float[
     dtype: DType
 ](val: Scalar[dtype], dst: MutPointer[Byte, _]) -> Int where (
-    dtype == DType.float64 or dtype == DType.float32
+    dtype == .float64 or dtype == .float32
 ):
     """Format `Float64`/`Float32` into `dst` (capacity >= 32) using native UInt128 Dragonbox.
 
@@ -325,7 +325,7 @@ def format_float[
         return out + 3
 
     var sig_u64: UInt64
-    comptime if dtype == DType.float64:
+    comptime if dtype == .float64:
         sig_u64 = UInt64(sig)
         _to_decimal_f64_fast(sig_u64, exp)
     else:

@@ -5,7 +5,7 @@ materialization (`eager=True`) directly into a contiguous string arena with
 inline 64-bit decoded scalars.
 """
 
-from std.collections import List, Span
+from std.collections import ImmSpan, List, Span
 from std.memory import ImmPointer, MutPointer, Pointer, bitcast, unsafe_memcpy
 
 from ..result import Result
@@ -67,7 +67,7 @@ struct _ParsedTape(Movable):
 
 
 @fieldwise_init
-struct _Frame(Copyable, Movable, TrivialRegisterPassable):
+struct _Frame(TrivialRegisterPassable):
     """Active container frame on the iterative parser stack."""
 
     var node_idx: UInt32
@@ -77,7 +77,7 @@ struct _Frame(Copyable, Movable, TrivialRegisterPassable):
 
 @inline(.never)
 def _make_parse_error(
-    data: Span[Byte, _], byte_offset: Int, msg: StaticString
+    data: ImmSpan[Byte, _], byte_offset: Int, msg: StaticString
 ) -> Error:
     """Compute 1-based `line:col` lazily on the cold error path."""
     var ptr = data.unsafe_ptr()
@@ -89,7 +89,7 @@ def _make_parse_error(
             line += 1
             line_start = i + 1
     var col = (limit - line_start) + 1
-    return Error(String(t"JSON parse error at {line}:{col}: {msg}"))
+    return Error(t"JSON parse error at {line}:{col}: {msg}")
 
 
 @inline(.always)
@@ -206,7 +206,7 @@ def _parse_eager_number(
                 return -1
             out_kind = NodeKind.Float
             out_flags = 0
-            out_bits = bitcast[DType.uint64, 1](fv)
+            out_bits = bitcast[.uint64, 1](fv)
             return end_pos
 
     # Pure integer fast path (<= 18 digits): guaranteed to fit in Int64.
@@ -236,7 +236,7 @@ def _parse_eager_number(
         return -1
     out_kind = NodeKind.Float
     out_flags = 0
-    out_bits = bitcast[DType.uint64, 1](fv)
+    out_bits = bitcast[.uint64, 1](fv)
     return p
 
 
@@ -250,7 +250,7 @@ def _match_true(ptr: ImmPointer[Byte, _], pos: Int, n: Int) -> Bool:
             and ptr[unsafe_offset=pos + 2] == Byte(ord("u"))
             and ptr[unsafe_offset=pos + 3] == Byte(ord("e"))
         )
-    return bitcast[DType.uint32, 1](ptr.unsafe_load[width=4](pos)) == UInt32(
+    return bitcast[.uint32, 1](ptr.unsafe_load[width=4](pos)) == UInt32(
         0x65757274
     )
 
@@ -266,9 +266,9 @@ def _match_false(ptr: ImmPointer[Byte, _], pos: Int, n: Int) -> Bool:
             and ptr[unsafe_offset=pos + 3] == Byte(ord("s"))
             and ptr[unsafe_offset=pos + 4] == Byte(ord("e"))
         )
-    return bitcast[DType.uint32, 1](
-        ptr.unsafe_load[width=4](pos + 1)
-    ) == UInt32(0x65736C61)
+    return bitcast[.uint32, 1](ptr.unsafe_load[width=4](pos + 1)) == UInt32(
+        0x65736C61
+    )
 
 
 @inline(.always)
@@ -281,7 +281,7 @@ def _match_null(ptr: ImmPointer[Byte, _], pos: Int, n: Int) -> Bool:
             and ptr[unsafe_offset=pos + 2] == Byte(ord("l"))
             and ptr[unsafe_offset=pos + 3] == Byte(ord("l"))
         )
-    return bitcast[DType.uint32, 1](ptr.unsafe_load[width=4](pos)) == UInt32(
+    return bitcast[.uint32, 1](ptr.unsafe_load[width=4](pos)) == UInt32(
         0x6C6C756E
     )
 
@@ -396,7 +396,7 @@ def _parse_tape_indexed[
     index_keys: Bool = True,
     padded: Bool = False,
 ](
-    data: Span[Byte, _],
+    data: ImmSpan[Byte, _],
     mut positions: List[UInt32],
     mut backslashes: List[UInt32],
 ) -> Result[_ParsedTape]:
@@ -1215,7 +1215,7 @@ def parse_tape_with_workspace[
     index_keys: Bool = True,
     padded: Bool = False,
 ](
-    data: Span[Byte, _],
+    data: ImmSpan[Byte, _],
     mut positions: List[UInt32],
     mut backslashes: List[UInt32],
 ) -> Result[_ParsedTape]:
@@ -1232,7 +1232,7 @@ def parse_tape[
     strict: Bool,
     eager: Bool = False,
     index_keys: Bool = True,
-](data: Span[Byte, _]) -> Result[_ParsedTape]:
+](data: ImmSpan[Byte, _]) -> Result[_ParsedTape]:
     """Parse RFC 8259 JSON bytes into a flat tape of 32-byte `Node`s.
 
     When `eager=True`, strings and keys are copied/unescaped directly into an

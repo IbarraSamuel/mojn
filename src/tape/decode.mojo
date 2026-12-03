@@ -1,7 +1,7 @@
 """RFC 8259 string, integer, float, and boolean decoders with SIMD fast paths."""
 
 from std.bit import count_trailing_zeros
-from std.collections import Array, Span
+from std.collections import Array, ImmSpan, Span
 from std.memory import ImmPointer, MutPointer, pack_bits, unsafe_memcpy
 
 from ..result import Result, ScalarResult
@@ -38,7 +38,7 @@ def _write_utf8_cp(dst: MutPointer[Byte, _], pos: Int, cp: UInt32) -> Int:
 def _decode_string_to_buf_impl[
     validate: Bool
 ](
-    raw: Span[Byte, _],
+    raw: ImmSpan[Byte, _],
     flags: UInt8,
     dst: MutPointer[Byte, _],
     mut err_msg: StaticString,
@@ -160,7 +160,7 @@ def _decode_string_to_buf_impl[
 
 @inline(.always)
 def decode_string_to_buf_unchecked(
-    raw: Span[Byte, _], flags: UInt8, dst: MutPointer[Byte, _]
+    raw: ImmSpan[Byte, _], flags: UInt8, dst: MutPointer[Byte, _]
 ) -> Int:
     """Unchecked fast string decode directly into `dst` (for `Mode.Eager` arena).
     """
@@ -168,7 +168,7 @@ def decode_string_to_buf_unchecked(
     return _decode_string_to_buf_impl[False](raw, flags, dst, err_msg)
 
 
-def decode_string(raw: Span[Byte, _], flags: UInt8) -> Result[String]:
+def decode_string(raw: ImmSpan[Byte, _], flags: UInt8) -> Result[String]:
     """Decode a JSON string body with validation into an owned `String`."""
     var n = len(raw)
     if (flags & NodeFlags.HAS_ESCAPE) == 0:
@@ -183,7 +183,7 @@ def decode_string(raw: Span[Byte, _], flags: UInt8) -> Result[String]:
     return .Ok(out^)
 
 
-def decode_string_unchecked(raw: Span[Byte, _], flags: UInt8) -> String:
+def decode_string_unchecked(raw: ImmSpan[Byte, _], flags: UInt8) -> String:
     """Unchecked fast string decode into an owned `String`."""
     var n = len(raw)
     if (flags & NodeFlags.HAS_ESCAPE) == 0:
@@ -198,7 +198,7 @@ def decode_string_unchecked(raw: Span[Byte, _], flags: UInt8) -> String:
 
 def decode_string_to_writer[
     validate: Bool
-](raw: Span[Byte, _], flags: UInt8, mut w: Some[Writer]) raises:
+](raw: ImmSpan[Byte, _], flags: UInt8, mut w: Some[Writer]) raises:
     """Stream a decoded JSON string directly into `w` with zero heap allocation.
     """
     var n = len(raw)
@@ -314,7 +314,7 @@ comptime _U64_MAX_MOD10: UInt64 = 5
 
 
 @inline(.always)
-def decode_int64(raw: Span[Byte, _]) -> ScalarResult[Int64]:
+def decode_int64(raw: ImmSpan[Byte, _]) -> ScalarResult[Int64]:
     """Parse a signed 64-bit JSON integer with overflow checking."""
     var n = len(raw)
     if n == 0:
@@ -351,7 +351,7 @@ def decode_int64(raw: Span[Byte, _]) -> ScalarResult[Int64]:
 
 
 @inline(.always)
-def decode_uint64(raw: Span[Byte, _]) -> ScalarResult[UInt64]:
+def decode_uint64(raw: ImmSpan[Byte, _]) -> ScalarResult[UInt64]:
     """Parse an unsigned 64-bit JSON integer with overflow checking."""
     var n = len(raw)
     if n == 0:
@@ -375,7 +375,7 @@ def decode_uint64(raw: Span[Byte, _]) -> ScalarResult[UInt64]:
 
 
 @inline(.always)
-def decode_int64_unchecked(raw: Span[Byte, _]) -> Int64:
+def decode_int64_unchecked(raw: ImmSpan[Byte, _]) -> Int64:
     """Fast branch-minimal `Int64` parse assuming valid JSON integer bytes."""
     var n = len(raw)
     var ptr = raw.unsafe_ptr()
@@ -394,7 +394,7 @@ def decode_int64_unchecked(raw: Span[Byte, _]) -> Int64:
 
 
 @inline(.always)
-def decode_float64(raw: Span[Byte, _]) -> ScalarResult[Float64]:
+def decode_float64(raw: ImmSpan[Byte, _]) -> ScalarResult[Float64]:
     """Parse a JSON number into IEEE-754 `Float64` using Clinger + Eisel-Lemire.
     """
     var v, ok = decode_float64_fast(raw)
@@ -404,7 +404,7 @@ def decode_float64(raw: Span[Byte, _]) -> ScalarResult[Float64]:
 
 
 @inline(.always)
-def decode_float64_unchecked(raw: Span[Byte, _]) -> Float64:
+def decode_float64_unchecked(raw: ImmSpan[Byte, _]) -> Float64:
     """Fast `Float64` parse assuming valid JSON number bytes."""
     var v, ok = decode_float64_fast(raw)
     return v if ok else 0.0

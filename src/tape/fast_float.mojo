@@ -11,7 +11,7 @@ Credits:
 
 from std.bit import count_leading_zeros
 from std.builtin.globals import global_constant
-from std.collections import Span
+from std.collections import ImmSpan
 from std.math import isinf
 from std.memory import ImmPointer, Pointer, bitcast
 
@@ -66,7 +66,7 @@ def _parse_8_digits(val: UInt64) -> UInt64:
 
 @inline(.always)
 def _bits_to_f64(bits: UInt64) -> Float64:
-    return bitcast[DType.float64, 1](bits)
+    return bitcast[.float64, 1](bits)
 
 
 @inline(.always)
@@ -245,13 +245,13 @@ def parse_float64_at(
         if rem_digits > 0:
             var fast_end = min(n, p + rem_digits)
             while p + 8 <= fast_end:
-                var w = bitcast[DType.uint64, 1](ptr.unsafe_load[width=8](p))
+                var w = bitcast[.uint64, 1](ptr.unsafe_load[width=8](p))
                 if not _is_8_digits(w):
                     break
                 sig = sig * 100_000_000 + _parse_8_digits(w)
                 p += 8
             if p + 4 <= fast_end:
-                var w4 = bitcast[DType.uint32, 1](ptr.unsafe_load[width=4](p))
+                var w4 = bitcast[.uint32, 1](ptr.unsafe_load[width=4](p))
                 if _is_4_digits(w4):
                     sig = sig * 10000 + _parse_4_digits(w4)
                     p += 4
@@ -314,7 +314,7 @@ def parse_float64_at(
 
 
 @inline(.always)
-def decode_float64_fast(raw: Span[Byte, _]) -> Tuple[Float64, Bool]:
+def decode_float64_fast(raw: ImmSpan[Byte, _]) -> Tuple[Float64, Bool]:
     """Fast IEEE-754 `Float64` decode for an entire JSON number byte span."""
     var n = len(raw)
     if n == 0:

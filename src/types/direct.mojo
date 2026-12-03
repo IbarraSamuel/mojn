@@ -18,7 +18,7 @@ from std.builtin.globals import global_constant
 from std.builtin.rebind import downcast
 from std.builtin.tuple import __TupleLike
 from std.builtin.variadics import TypeList
-from std.collections import Array, Dict, List, Set, Span
+from std.collections import Array, Dict, ImmSpan, List, Set, Span
 from std.memory import (
     ImmPointer,
     MaybeUninit,
@@ -101,14 +101,14 @@ comptime _UNESC_LUT = _build_unesc_lut()
 
 
 struct _DirectReader[origin: ImmOrigin](Movable):
-    var data: Span[Byte, Self.origin]
-    var ptr: Pointer[Byte, Self.origin]
+    var data: ImmSpan[Byte, Self.origin]
+    var ptr: ImmPointer[Byte, Self.origin]
     var n: Int
     var pos: Int
     var depth: Int
 
     @inline(.always)
-    def __init__(out self, data: Span[Byte, Self.origin]):
+    def __init__(out self, data: ImmSpan[Byte, Self.origin]):
         self.data = data
         self.ptr = data.unsafe_ptr()
         self.n = len(data)
@@ -120,7 +120,7 @@ struct _DirectReader[origin: ImmOrigin](Movable):
         self.pos = skip_ws(self.ptr, self.pos, self.n)
 
     @inline(.always)
-    def eof(self) -> Bool:
+    def eof(self) -> Bool __accesses(none Self.origin):
         return self.pos >= self.n
 
     @inline(.always)
@@ -160,13 +160,13 @@ struct _DirectReader[origin: ImmOrigin](Movable):
             raise Error("Expected JSON boolean.")
         var b = self.ptr[unsafe_offset=self.pos]
         if b == Byte(ord("t")):
-            if self.pos + 4 <= self.n and bitcast[DType.uint32, 1](
+            if self.pos + 4 <= self.n and bitcast[.uint32, 1](
                 self.ptr.unsafe_load[width=4](self.pos)
             ) == UInt32(0x65757274):
                 self.pos += 4
                 return True
         elif b == Byte(ord("f")):
-            if self.pos + 5 <= self.n and bitcast[DType.uint32, 1](
+            if self.pos + 5 <= self.n and bitcast[.uint32, 1](
                 self.ptr.unsafe_load[width=4](self.pos + 1)
             ) == UInt32(0x65736C61):
                 self.pos += 5
@@ -214,7 +214,7 @@ struct _DirectReader[origin: ImmOrigin](Movable):
 
         # SWAR 8-digit fast chunk if >= 8 bytes remain.
         if p + 8 <= n:
-            var w = bitcast[DType.uint64, 1](ptr.unsafe_load[width=8](p))
+            var w = bitcast[.uint64, 1](ptr.unsafe_load[width=8](p))
             if _is_8_digits(w):
                 acc = acc * 100_000_000 + _parse_8_digits(w)
                 p += 8
@@ -734,42 +734,38 @@ def _match_quoted_key_colon[
         )
     elif TOTAL == 4:
         comptime W = _qkc_u32[target, 0]()
-        return bitcast[DType.uint32, 1](p.unsafe_load[width=4](0)) == W
+        return bitcast[.uint32, 1](p.unsafe_load[width=4](0)) == W
     elif TOTAL <= 7:
         comptime W0 = _qkc_u32[target, 0]()
         comptime W1 = _qkc_u32[target, TOTAL - 4]()
         return (
-            bitcast[DType.uint32, 1](p.unsafe_load[width=4](0)) == W0
-            and bitcast[DType.uint32, 1](p.unsafe_load[width=4](TOTAL - 4))
-            == W1
+            bitcast[.uint32, 1](p.unsafe_load[width=4](0)) == W0
+            and bitcast[.uint32, 1](p.unsafe_load[width=4](TOTAL - 4)) == W1
         )
     elif TOTAL == 8:
         comptime W = _qkc_u64[target, 0]()
-        return bitcast[DType.uint64, 1](p.unsafe_load[width=8](0)) == W
+        return bitcast[.uint64, 1](p.unsafe_load[width=8](0)) == W
     elif TOTAL <= 16:
         comptime W0 = _qkc_u64[target, 0]()
         comptime W1 = _qkc_u64[target, TOTAL - 8]()
         return (
-            bitcast[DType.uint64, 1](p.unsafe_load[width=8](0)) == W0
-            and bitcast[DType.uint64, 1](p.unsafe_load[width=8](TOTAL - 8))
-            == W1
+            bitcast[.uint64, 1](p.unsafe_load[width=8](0)) == W0
+            and bitcast[.uint64, 1](p.unsafe_load[width=8](TOTAL - 8)) == W1
         )
     else:
         comptime FULL_WORDS = (TOTAL - 1) // 8
         comptime for wi in range(FULL_WORDS):
             comptime W = _qkc_u64[target, wi * 8]()
-            if bitcast[DType.uint64, 1](p.unsafe_load[width=8](wi * 8)) != W:
+            if bitcast[.uint64, 1](p.unsafe_load[width=8](wi * 8)) != W:
                 return False
         comptime WLAST = _qkc_u64[target, TOTAL - 8]()
-        return (
-            bitcast[DType.uint64, 1](p.unsafe_load[width=8](TOTAL - 8)) == WLAST
-        )
+        return bitcast[.uint64, 1](p.unsafe_load[width=8](TOTAL - 8)) == WLAST
 
 
 @inline(.always)
 def _key_matches_comptime[
     target: StaticString
-](raw: Span[Byte, _], has_esc: Bool) raises -> Bool:
+](raw: ImmSpan[Byte, _], has_esc: Bool) raises -> Bool:
     comptime TLEN = len(target.as_bytes())
     if not has_esc:
         if len(raw) != TLEN:
@@ -783,37 +779,35 @@ def _key_matches_comptime[
             comptime W: UInt16 = UInt16(target.as_bytes()[0]) | (
                 UInt16(target.as_bytes()[1]) << 8
             )
-            return bitcast[DType.uint16, 1](rp.unsafe_load[width=2](0)) == W
+            return bitcast[.uint16, 1](rp.unsafe_load[width=2](0)) == W
         elif TLEN == 3:
             comptime W: UInt16 = UInt16(target.as_bytes()[0]) | (
                 UInt16(target.as_bytes()[1]) << 8
             )
             comptime B2: Byte = target.as_bytes()[2]
             return (
-                bitcast[DType.uint16, 1](rp.unsafe_load[width=2](0)) == W
+                bitcast[.uint16, 1](rp.unsafe_load[width=2](0)) == W
                 and rp[unsafe_offset=2] == B2
             )
         elif TLEN == 4:
             comptime W = _const_u32[target, 0]()
-            return bitcast[DType.uint32, 1](rp.unsafe_load[width=4](0)) == W
+            return bitcast[.uint32, 1](rp.unsafe_load[width=4](0)) == W
         elif TLEN <= 7:
             comptime W0 = _const_u32[target, 0]()
             comptime W1 = _const_u32[target, TLEN - 4]()
             return (
-                bitcast[DType.uint32, 1](rp.unsafe_load[width=4](0)) == W0
-                and bitcast[DType.uint32, 1](rp.unsafe_load[width=4](TLEN - 4))
-                == W1
+                bitcast[.uint32, 1](rp.unsafe_load[width=4](0)) == W0
+                and bitcast[.uint32, 1](rp.unsafe_load[width=4](TLEN - 4)) == W1
             )
         elif TLEN == 8:
             comptime W = _const_u64[target, 0]()
-            return bitcast[DType.uint64, 1](rp.unsafe_load[width=8](0)) == W
+            return bitcast[.uint64, 1](rp.unsafe_load[width=8](0)) == W
         elif TLEN <= 16:
             comptime W0 = _const_u64[target, 0]()
             comptime W1 = _const_u64[target, TLEN - 8]()
             return (
-                bitcast[DType.uint64, 1](rp.unsafe_load[width=8](0)) == W0
-                and bitcast[DType.uint64, 1](rp.unsafe_load[width=8](TLEN - 8))
-                == W1
+                bitcast[.uint64, 1](rp.unsafe_load[width=8](0)) == W0
+                and bitcast[.uint64, 1](rp.unsafe_load[width=8](TLEN - 8)) == W1
             )
         else:
             var tb = materialize[target]().as_bytes()
@@ -823,7 +817,7 @@ def _key_matches_comptime[
 
 @inline(.never)
 def _key_matches_escaped_slow(
-    raw: Span[Byte, _], target: StaticString
+    raw: ImmSpan[Byte, _], target: StaticString
 ) raises -> Bool:
     var tb = target.as_bytes()
     if len(raw) <= 256:
@@ -846,11 +840,10 @@ def _key_matches_escaped_slow(
 
 def _struct_has_any_skipped[T: AnyType]() -> Bool:
     comptime nfields = reflect[T].field_count()
-    var found = False
     comptime for fi in range(nfields):
         comptime if _field_is_skipped[T, fi]():
-            found = True
-    return found
+            return True
+    return False
 
 
 @inline(.always)
@@ -882,11 +875,10 @@ def _assign_parsed_field[
 
 def _struct_has_any_flatten[T: AnyType]() -> Bool:
     comptime nfields = reflect[T].field_count()
-    var found = False
     comptime for fi in range(nfields):
         comptime if _field_is_flattened[T, fi]():
-            found = True
-    return found
+            return True
+    return False
 
 
 def _build_first_byte_lut[T: AnyType]() -> Tuple[Bool, Array[Int8, 256]]:
@@ -1160,7 +1152,7 @@ def _direct_parse_struct[
                                 == Byte(ord('"'))
                             ):
                                 var w = UInt64(
-                                    bitcast[DType.uint16, 1](
+                                    bitcast[.uint16, 1](
                                         reader.ptr.unsafe_load[width=2](
                                             reader.pos + 1 + _U16_OFF
                                         )
@@ -1257,9 +1249,7 @@ def _direct_parse_struct[
                                 ).take() if k_esc else String(
                                     StringSpan(unsafe_from_utf8=k_raw)
                                 )
-                                raise Error(
-                                    String(t"Unknown JSON field '{kstr}'.")
-                                )
+                                raise Error(t"Unknown JSON field '{kstr}'.")
                             reader.skip_value()
 
                     if reader.pos < reader.n and reader.ptr[
@@ -1327,10 +1317,8 @@ def _direct_parse_struct[
                     else:
                         comptime PRIMARY = _effective_field_name[T, fi]()
                         raise Error(
-                            String(
-                                t"Missing required JSON field"
-                                t" '{materialize[PRIMARY]()}'."
-                            )
+                            t"Missing required JSON field"
+                            t" '{materialize[PRIMARY]()}'."
                         )
     except err:
         reader.depth -= 1
@@ -1352,57 +1340,61 @@ def _direct_parse[
     comptime r = reflect[T]
     comptime bname = r.base_name()
 
-    comptime if T == Bool:
-        return rebind_var[T](reader.parse_bool())
-    elif T == Int:
-        return rebind_var[T](Int(reader.parse_int64()))
-    elif T == Int64:
-        return rebind_var[T](reader.parse_int64())
-    elif T == Int32:
-        var v = reader.parse_int64()
-        if v < -2147483648 or v > 2147483647:
-            raise Error("JSON integer out of Int32 range.")
-        return rebind_var[T](Int32(v))
-    elif T == Int16:
-        var v = reader.parse_int64()
-        if v < -32768 or v > 32767:
-            raise Error("JSON integer out of Int16 range.")
-        return rebind_var[T](Int16(v))
-    elif T == Int8:
-        var v = reader.parse_int64()
-        if v < -128 or v > 127:
-            raise Error("JSON integer out of Int8 range.")
-        return rebind_var[T](Int8(v))
-    elif T == UInt:
-        return rebind_var[T](UInt(reader.parse_uint64()))
-    elif T == UInt64:
-        return rebind_var[T](reader.parse_uint64())
-    elif T == UInt32:
-        var v = reader.parse_uint64()
-        if v > 4294967295:
-            raise Error("JSON integer out of UInt32 range.")
-        return rebind_var[T](UInt32(v))
-    elif T == UInt16:
-        var v = reader.parse_uint64()
-        if v > 65535:
-            raise Error("JSON integer out of UInt16 range.")
-        return rebind_var[T](UInt16(v))
-    elif T == UInt8:
-        var v = reader.parse_uint64()
-        if v > 255:
-            raise Error("JSON integer out of UInt8 range.")
-        return rebind_var[T](UInt8(v))
-    elif T == Float64:
-        return rebind_var[T](reader.parse_float64())
-    elif T == Float32:
-        return rebind_var[T](Float32(reader.parse_float64()))
-    elif T == String:
-        var s = reader.parse_string()
-        return rebind_var[T](s^)
-    elif T == StringSpan[reader.origin]:
-        var sp = reader.parse_string_span()
-        return rebind_var[T](sp)
-    elif bname == "Optional":
+    comptime match T:
+        case == Bool:
+            return rebind_var[T](reader.parse_bool())
+        case == Int:
+            return rebind_var[T](Int(reader.parse_int64()))
+        case == Int64:
+            return rebind_var[T](reader.parse_int64())
+        case == Int32:
+            var v = reader.parse_int64()
+            if v < -2147483648 or v > 2147483647:
+                raise Error("JSON integer out of Int32 range.")
+            return rebind_var[T](Int32(v))
+        case == Int16:
+            var v = reader.parse_int64()
+            if v < -32768 or v > 32767:
+                raise Error("JSON integer out of Int16 range.")
+            return rebind_var[T](Int16(v))
+        case == Int8:
+            var v = reader.parse_int64()
+            if v < -128 or v > 127:
+                raise Error("JSON integer out of Int8 range.")
+            return rebind_var[T](Int8(v))
+        case == UInt:
+            return rebind_var[T](UInt(reader.parse_uint64()))
+        case == UInt64:
+            return rebind_var[T](reader.parse_uint64())
+        case == UInt32:
+            var v = reader.parse_uint64()
+            if v > 4294967295:
+                raise Error("JSON integer out of UInt32 range.")
+            return rebind_var[T](UInt32(v))
+        case == UInt16:
+            var v = reader.parse_uint64()
+            if v > 65535:
+                raise Error("JSON integer out of UInt16 range.")
+            return rebind_var[T](UInt16(v))
+        case == UInt8:
+            var v = reader.parse_uint64()
+            if v > 255:
+                raise Error("JSON integer out of UInt8 range.")
+            return rebind_var[T](UInt8(v))
+        case == Float64:
+            return rebind_var[T](reader.parse_float64())
+        case == Float32:
+            return rebind_var[T](Float32(reader.parse_float64()))
+        case == String:
+            var s = reader.parse_string()
+            return rebind_var[T](s^)
+        case == StringSpan[reader.origin]:
+            var sp = reader.parse_string_span()
+            return rebind_var[T](sp)
+        case _:
+            pass
+
+    comptime if bname == "Optional":
         comptime assert conforms_to(T, EnumLike)
         comptime Case1 = TypeList[
             Trait=AnyType, downcast[T, EnumLike]._enum_case_types
@@ -1422,12 +1414,10 @@ def _direct_parse[
     elif bname == "List":
         if reader.depth >= _MAX_DIRECT_DEPTH:
             raise Error("Maximum JSON nesting depth exceeded.")
-        comptime assert conforms_to(T, Iterable)
-        comptime RawElem = downcast[T, Iterable].IteratorType[
-            origin_of()
-        ].Element
-        comptime assert conforms_to(RawElem, Copyable & Deinitable)
-        comptime Elem = downcast[RawElem, Copyable & Deinitable]
+        comptime assert conforms_to(T, IterableOwned)
+        comptime RawElem = downcast[T, IterableOwned].IteratorOwnedType.Element
+        comptime assert conforms_to(RawElem, Movable & Deinitable)
+        comptime Elem = downcast[RawElem, Movable & Deinitable]
         reader.expect_byte(Byte(ord("[")))
         reader.depth += 1
         var init_cap = 0
@@ -1468,12 +1458,10 @@ def _direct_parse[
     elif bname == "Array":
         if reader.depth >= _MAX_DIRECT_DEPTH:
             raise Error("Maximum JSON nesting depth exceeded.")
-        comptime assert conforms_to(T, Iterable)
-        comptime RawElem = downcast[T, Iterable].IteratorType[
-            origin_of()
-        ].Element
-        comptime assert conforms_to(RawElem, Copyable & Deinitable)
-        comptime Elem = downcast[RawElem, Copyable & Deinitable]
+        comptime assert conforms_to(T, IterableOwned)
+        comptime RawElem = downcast[T, IterableOwned].IteratorOwnedType.Element
+        comptime assert conforms_to(RawElem, Movable & Deinitable)
+        comptime Elem = downcast[RawElem, Movable & Deinitable]
         comptime N = _static_len[T]()
         reader.expect_byte(Byte(ord("[")))
         reader.depth += 1
@@ -1489,9 +1477,7 @@ def _direct_parse[
             else:
                 while True:
                     if idx >= N:
-                        raise Error(
-                            String(t"JSON array exceeds fixed length {N}.")
-                        )
+                        raise Error(t"JSON array exceeds fixed length {N}.")
                     try:
                         base_ptr.unsafe_offset(idx).unsafe_write(
                             _direct_parse[Elem](reader)
@@ -1509,9 +1495,7 @@ def _direct_parse[
                     else:
                         raise Error("Expected ',' or ']' in JSON array.")
             if idx != N:
-                raise Error(
-                    String(t"Expected JSON array of length {N}, got {idx}.")
-                )
+                raise Error(t"Expected JSON array of length {N}, got {idx}.")
         except err:
             reader.depth -= 1
             _destroy_partial_array(base_ptr, idx)
@@ -1653,7 +1637,7 @@ def _direct_parse[
                         downcast[T, __Union & Movable & Deinitable], ci
                     ](rebind_var[downcast[CaseT, Movable]](empty^))
                 )
-        raise Error(String(t"Unknown enum variant '{s}'."))
+        raise Error(t"Unknown enum variant '{s}'.")
     elif conforms_to(T, _VariantConstructible) or conforms_to(T, __Union):
         # Backtrack over the current value slice and delegate to the tape view
         # so tagged/untagged unions and OneOf alternatives evaluate cleanly.
@@ -1679,14 +1663,14 @@ def _direct_parse[
     elif r.is_struct():
         return _direct_parse_struct[T](reader)
     else:
-        comptime assert False, String(
-            t"from_json: unsupported target type '{r.name()}'"
-        )
+        comptime assert (
+            False
+        ), t"from_json: unsupported target type '{r.name()}'"
 
 
 def from_json[
     T: Movable & Deinitable, *, validate_utf8: Bool = True
-](raw: Span[Byte, _]) raises -> T:
+](raw: ImmSpan[Byte, _]) raises -> T:
     """Fast-path zero-tape JSON deserializer directly into `T` from UTF-8 bytes.
     """
     comptime if validate_utf8:
@@ -1708,7 +1692,7 @@ def from_json[
     return from_json[T, validate_utf8=validate_utf8](raw.as_bytes())
 
 
-def try_from_json[T: Movable & Deinitable](raw: Span[Byte, _]) -> Result[T]:
+def try_from_json[T: Movable & Deinitable](raw: ImmSpan[Byte, _]) -> Result[T]:
     """Non-raising `from_json[T]` returning `Result[T]`."""
     try:
         return .Ok(from_json[T](raw))

@@ -21,8 +21,8 @@ from std.sys.intrinsics import llvm_intrinsic
 
 from .lexer import _utf8_check_chunk16, _utf8_step16
 
-comptime _U8x16 = SIMD[DType.uint8, 16]
-comptime _B16 = SIMD[DType.bool, 16]
+comptime _U8x16 = SIMD[.uint8, 16]
+comptime _B16 = SIMD[.bool, 16]
 comptime _NEON = CompilationTarget.has_neon()
 comptime _AVX2 = CompilationTarget.has_avx2()
 comptime _HAS_BYTE_SHUFFLE = _NEON or _AVX2
@@ -79,7 +79,7 @@ def _movemask_b64(b0: _B16, b1: _B16, b2: _B16, b3: _B16) -> UInt64:
             )
             s0 = llvm_intrinsic["llvm.aarch64.neon.addp.v16i8", _U8x16](s0, s1)
             s0 = llvm_intrinsic["llvm.aarch64.neon.addp.v16i8", _U8x16](s0, s0)
-            return bitcast[DType.uint64, 2](s0)[0]
+            return bitcast[.uint64, 2](s0)[0]
     return (
         UInt64(pack_bits(b0))
         | (UInt64(pack_bits(b1)) << 16)
@@ -96,14 +96,12 @@ def _prefix_xor(bitmask: UInt64) -> UInt64:
             var prod = llvm_intrinsic["llvm.aarch64.neon.pmull64", _U8x16](
                 bitmask, ~UInt64(0)
             )
-            return bitcast[DType.uint64, 2](prod)[0]
+            return bitcast[.uint64, 2](prod)[0]
     comptime if _PCLMUL:
         if not __is_run_in_comptime_interpreter:
-            var prod = llvm_intrinsic[
-                "llvm.x86.pclmulqdq", SIMD[DType.uint64, 2]
-            ](
-                SIMD[DType.uint64, 2](bitmask, 0),
-                SIMD[DType.uint64, 2](~UInt64(0), 0),
+            var prod = llvm_intrinsic["llvm.x86.pclmulqdq", SIMD[.uint64, 2]](
+                SIMD[.uint64, 2](bitmask, 0),
+                SIMD[.uint64, 2](~UInt64(0), 0),
                 Int8(0),
             )
             return prod[0]
@@ -215,7 +213,7 @@ def _append_backslashes(
 
 
 @fieldwise_init
-struct Stage1Meta(Copyable, Movable, TrivialRegisterPassable):
+struct Stage1Meta(TrivialRegisterPassable):
     """Summary metadata produced by `build_stage1_into`."""
 
     var string_bytes: Int

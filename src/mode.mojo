@@ -4,9 +4,7 @@ from std.builtin.enum_like import EnumLike
 from std.builtin.variadics import ParameterList, TypeList
 
 
-struct Mode(
-    EnumLike, Equatable, ImplicitlyCopyable, TrivialRegisterPassable, Writable
-):
+struct Mode(EnumLike, Equatable, TrivialRegisterPassable, Writable):
     """Parsing and access modes for `parse_json` and `Json`.
 
     - `Mode.Strict` (default): Lazy zero-copy parser with full RFC 8259 validation.

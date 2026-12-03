@@ -13,7 +13,7 @@ Credits:
 - RFC 6901 JSON Pointer syntax & `~0`/`~1` unescaping per IETF RFC 6901.
 """
 
-from std.collections import List, Span
+from std.collections import ImmSpan, List, Span
 from std.memory import ImmPointer, Pointer
 
 from ..mode import Mode
@@ -67,12 +67,7 @@ def _unescape_pointer_segment(seg: StringSpan) raises -> String:
 
 @inline(.always)
 def _segment_has_tilde(seg: StringSpan) -> Bool:
-    var raw = seg.as_bytes()
-    var ptr = raw.unsafe_ptr()
-    for i in range(len(raw)):
-        if ptr[unsafe_offset=i] == Byte(ord("~")):
-            return True
-    return False
+    return "~" in seg
 
 
 @inline(.always)
@@ -106,7 +101,7 @@ struct JsonCursor[origin: ImmOrigin, mode: Mode = Mode.Strict](Movable):
     scalar readers with zero-copy `StringSpan` extraction.
     """
 
-    var _data: Span[Byte, Self.origin]
+    var _data: ImmSpan[Byte, Self.origin]
     var _positions: List[UInt32]
     var _backslashes: List[UInt32]
     var _ti: Int
@@ -114,11 +109,11 @@ struct JsonCursor[origin: ImmOrigin, mode: Mode = Mode.Strict](Movable):
 
     def __init__(
         out self,
-        data: Span[Byte, Self.origin],
+        data: ImmSpan[Byte, Self.origin],
         var positions: List[UInt32],
         var backslashes: List[UInt32],
         ti: Int = 0,
-    ):
+    ) __accesses(none Self.origin):
         self._data = data
         self._positions = positions^
         self._backslashes = backslashes^
@@ -126,19 +121,19 @@ struct JsonCursor[origin: ImmOrigin, mode: Mode = Mode.Strict](Movable):
         self._bs_cursor = 0
 
     @inline(.always)
-    def save(self) -> Int:
+    def save(self) -> Int __accesses(none Self.origin):
         """Save the current cursor token position for later `restore()`."""
         return self._ti
 
     @inline(.always)
-    def restore(mut self, mark: Int):
+    def restore(mut self, mark: Int) __accesses(none Self.origin):
         """Restore the cursor to a previously saved token position."""
         if mark < self._ti:
             self._bs_cursor = 0
         self._ti = mark
 
     @inline(.always)
-    def at_end(self) -> Bool:
+    def at_end(self) -> Bool __accesses(none Self.origin):
         """Return `True` if the cursor has consumed all structural tokens."""
         return self._ti >= len(self._positions)
 
@@ -702,7 +697,7 @@ struct JsonCursor[origin: ImmOrigin, mode: Mode = Mode.Strict](Movable):
                 raise Error("Malformed JSON float.")
         return val
 
-    def raw_span(mut self) raises -> Span[Byte, Self.origin]:
+    def raw_span(mut self) raises -> ImmSpan[Byte, Self.origin]:
         """Return the raw JSON byte slice of the current value and advance past it.
         """
         var n_toks = len(self._positions)
@@ -734,8 +729,8 @@ struct JsonCursor[origin: ImmOrigin, mode: Mode = Mode.Strict](Movable):
 
 
 def try_open_cursor[
-    mode: Mode = Mode.Strict
-](data: Span[Byte, _]) -> Result[JsonCursor[data.origin, mode]]:
+    mode: Mode = .Strict
+](data: ImmSpan[Byte, _]) -> Result[JsonCursor[data.origin, mode]]:
     """Build a Stage-1 structural index and return an On-Demand `JsonCursor`."""
     comptime strict = mode != Mode.Trusted
     var s1 = build_stage1_index[
@@ -766,23 +761,23 @@ def try_open_cursor[
 
 @inline(.always)
 def open_cursor[
-    mode: Mode = Mode.Strict
-](data: Span[Byte, _]) raises -> JsonCursor[data.origin, mode]:
+    mode: Mode = .Strict
+](data: ImmSpan[Byte, _]) raises -> JsonCursor[data.origin, mode]:
     """Open an On-Demand Stage-1 `JsonCursor` over UTF-8 JSON bytes."""
     return try_open_cursor[mode](data).take()
 
 
 @inline(.always)
 def open_cursor[
-    mode: Mode = Mode.Strict
+    mode: Mode = .Strict
 ](src: StringSpan) raises -> JsonCursor[src.origin, mode]:
     """Open an On-Demand Stage-1 `JsonCursor` over a JSON `StringSpan`."""
     return try_open_cursor[mode](src.as_bytes()).take()
 
 
 def query_pointer[
-    mode: Mode = Mode.Strict
-](data: Span[Byte, _], pointer: StringSpan) raises -> JsonCursor[
+    mode: Mode = .Strict
+](data: ImmSpan[Byte, _], pointer: StringSpan) raises -> JsonCursor[
     data.origin, mode
 ]:
     """Open a `JsonCursor` and position it directly at the RFC 6901 `pointer`.
@@ -791,20 +786,20 @@ def query_pointer[
     """
     var cur = open_cursor[mode](data)
     if not cur.at_pointer(pointer):
-        raise Error(String(t"JSON Pointer path not found: '{pointer}'."))
+        raise Error(t"JSON Pointer path not found: '{pointer}'.")
     return cur^
 
 
 def query_pointer[
-    mode: Mode = Mode.Strict
+    mode: Mode = .Strict
 ](src: StringSpan, pointer: StringSpan) raises -> JsonCursor[src.origin, mode]:
     """Open a `JsonCursor` over `src` and position it directly at `pointer`."""
     return query_pointer[mode](src.as_bytes(), pointer)
 
 
 def try_query_pointer[
-    mode: Mode = Mode.Strict
-](data: Span[Byte, _], pointer: StringSpan) -> Result[
+    mode: Mode = .Strict
+](data: ImmSpan[Byte, _], pointer: StringSpan) -> Result[
     JsonCursor[data.origin, mode]
 ]:
     """Non-raising `query_pointer` returning `Result[JsonCursor]`."""
@@ -828,27 +823,27 @@ def try_query_pointer[
 struct CursorView[
     data_origin: ImmOrigin,
     idx_origin: ImmOrigin,
-    mode: Mode = Mode.Strict,
-](Copyable, Movable):
+    mode: Mode = .Strict,
+](Copyable):
     """Non-owning On-Demand cursor borrowing Stage-1 index buffers from `CursorParser`.
 
     Zero heap allocations per query in steady state.
     """
 
-    var _data: Span[Byte, Self.data_origin]
-    var _positions: Span[UInt32, Self.idx_origin]
-    var _backslashes: Span[UInt32, Self.idx_origin]
+    var _data: ImmSpan[Byte, Self.data_origin]
+    var _positions: ImmSpan[UInt32, Self.idx_origin]
+    var _backslashes: ImmSpan[UInt32, Self.idx_origin]
     var _ti: Int
     var _bs_cursor: Int
 
     @inline(.always)
     def __init__(
         out self,
-        data: Span[Byte, Self.data_origin],
-        positions: Span[UInt32, Self.idx_origin],
-        backslashes: Span[UInt32, Self.idx_origin],
+        data: ImmSpan[Byte, Self.data_origin],
+        positions: ImmSpan[UInt32, Self.idx_origin],
+        backslashes: ImmSpan[UInt32, Self.idx_origin],
         ti: Int = 0,
-    ):
+    ) __accesses(none Self.data_origin, none Self.idx_origin):
         self._data = data
         self._positions = positions
         self._backslashes = backslashes
@@ -856,17 +851,21 @@ struct CursorView[
         self._bs_cursor = 0
 
     @inline(.always)
-    def save(self) -> Int:
+    def save(
+        self,
+    ) -> Int __accesses(none Self.data_origin, none Self.idx_origin):
         return self._ti
 
     @inline(.always)
-    def restore(mut self, mark: Int):
+    def restore(
+        mut self, mark: Int
+    ) __accesses(none Self.data_origin, none Self.idx_origin):
         if mark < self._ti:
             self._bs_cursor = 0
         self._ti = mark
 
     @inline(.always)
-    def at_end(self) -> Bool:
+    def at_end(self) -> Bool __accesses(none Self.data_origin):
         return self._ti >= len(self._positions)
 
     @inline(.always)
@@ -1376,7 +1375,7 @@ struct CursorView[
                 raise Error("Malformed JSON float.")
         return val
 
-    def raw_span(mut self) raises -> Span[Byte, Self.data_origin]:
+    def raw_span(mut self) raises -> ImmSpan[Byte, Self.data_origin]:
         var n_toks = len(self._positions)
         if self._ti >= n_toks:
             raise Error("Unexpected end of JSON input.")
@@ -1420,7 +1419,7 @@ struct CursorParser[mode: Mode = Mode.Strict](Movable):
         self._positions = List[UInt32](capacity=capacity)
         self._backslashes = List[UInt32]()
 
-    def _index[padded: Bool](mut self, data: Span[Byte, _]) raises:
+    def _index[padded: Bool](mut self, data: ImmSpan[Byte, _]) raises:
         comptime strict = Self.mode != Mode.Trusted
         var meta = build_stage1_into[
             check_ctrl=strict,
@@ -1441,16 +1440,16 @@ struct CursorParser[mode: Mode = Mode.Strict](Movable):
     @inline(.always)
     def _view[
         data_origin: ImmOrigin
-    ](ref self, data: Span[Byte, data_origin]) -> CursorView[
+    ](ref self, data: ImmSpan[Byte, data_origin]) -> CursorView[
         data_origin, ImmOrigin(origin_of(self)), Self.mode
     ]:
-        var pos_span = Span[UInt32, ImmOrigin(origin_of(self))](
+        var pos_span = ImmSpan[UInt32, ImmOrigin(origin_of(self))](
             unsafe_ptr=self._positions.unsafe_ptr()
             .unsafe_mut_cast[False]()
             .unsafe_origin_cast[ImmOrigin(origin_of(self))](),
             length=len(self._positions),
         )
-        var bs_span = Span[UInt32, ImmOrigin(origin_of(self))](
+        var bs_span = ImmSpan[UInt32, ImmOrigin(origin_of(self))](
             unsafe_ptr=self._backslashes.unsafe_ptr()
             .unsafe_mut_cast[False]()
             .unsafe_origin_cast[ImmOrigin(origin_of(self))](),
@@ -1461,7 +1460,7 @@ struct CursorParser[mode: Mode = Mode.Strict](Movable):
         )
 
     def open(
-        mut self, data: Span[Byte, _]
+        mut self, data: ImmSpan[Byte, _]
     ) raises -> CursorView[data.origin, ImmOrigin(origin_of(self)), Self.mode]:
         """Index `data` into the reusable workspace and return a zero-alloc `CursorView`.
         """
@@ -1487,13 +1486,13 @@ struct CursorParser[mode: Mode = Mode.Strict](Movable):
         return self._view(data)
 
     def query_pointer(
-        mut self, data: Span[Byte, _], pointer: StringSpan
+        mut self, data: ImmSpan[Byte, _], pointer: StringSpan
     ) raises -> CursorView[data.origin, ImmOrigin(origin_of(self)), Self.mode]:
         """Index `data` and position a `CursorView` directly at RFC 6901 `pointer`.
         """
         var cur = self.open(data)
         if not cur.at_pointer(pointer):
-            raise Error(String(t"JSON Pointer path not found: '{pointer}'."))
+            raise Error(t"JSON Pointer path not found: '{pointer}'.")
         return cur^
 
     def query_pointer(
@@ -1508,5 +1507,5 @@ struct CursorParser[mode: Mode = Mode.Strict](Movable):
     ]:
         var cur = self.open_padded(padded)
         if not cur.at_pointer(pointer):
-            raise Error(String(t"JSON Pointer path not found: '{pointer}'."))
+            raise Error(t"JSON Pointer path not found: '{pointer}'.")
         return cur^
