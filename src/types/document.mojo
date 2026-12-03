@@ -4,6 +4,7 @@ from std.collections import ImmSpan, List, Span
 from std.memory import ImmPointer, Pointer, unsafe_memcpy
 from std.utils import Variant
 
+from ..error import JsonError
 from ..mode import Mode
 from ..result import Result
 from ..tape.decode import (
@@ -268,7 +269,7 @@ struct JsonDocument[
         return self.root().keys()
 
     @inline(.always)
-    def take[T: Movable & Deinitable](ref self) raises -> T:
+    def take[T: Movable & Deinitable](ref self) raises JsonError -> T:
         return self.root().take[T]()
 
     @inline(.always)
@@ -278,7 +279,7 @@ struct JsonDocument[
     @inline(.always)
     def take[
         *Ts: Movable & Deinitable
-    ](ref self) raises -> Variant[*Ts] where Ts.length > 1:
+    ](ref self) raises JsonError -> Variant[*Ts] where Ts.length > 1:
         return self.root().take[*Ts]()
 
     def write_to(self, mut w: Some[Writer]):

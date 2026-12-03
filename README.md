@@ -277,7 +277,7 @@ def main() raises:
 
 ### Non-Raising Error Handling (`Result`)
 
-All `try_*` functions return a linear `Result[T, Error]` that must be explicitly consumed (`.take()`, `.take_error()`, `.as_optional()`, `.or_else(...)`):
+All raising APIs raise a typed `JsonError` (with `kind: JsonErrorKind`, `message`, `line`, and `column`), and all `try_*` functions return a linear `Result[T, JsonError]` that must be explicitly consumed (`.take()`, `.take_error()`, `.as_optional()`, `.or_else(...)`):
 
 ```mojo
 from mojn import try_from_json, try_parse_json

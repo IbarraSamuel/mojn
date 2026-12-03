@@ -10,6 +10,8 @@ from std.testing import (
 
 from mojn import (
     CursorParser,
+    JsonError,
+    JsonErrorKind,
     JsonParser,
     Kind,
     KindTag,
@@ -124,31 +126,34 @@ def test_contiguous_and_slotted_arrays() raises:
 
 
 def test_strict_rejection_cases() raises:
-    with assert_raises[Error]():
+    with assert_raises[JsonError]():
         _ = parse_json("")
-    with assert_raises[Error]():
+    with assert_raises[JsonError]():
         _ = parse_json('{"a": 01}')  # leading zero
-    with assert_raises[Error]():
+    with assert_raises[JsonError]():
         _ = parse_json('{"a": 1,}')  # trailing comma
-    with assert_raises[Error]():
+    with assert_raises[JsonError]():
         _ = parse_json("[1, 2,]")  # trailing comma
-    with assert_raises[Error]():
+    with assert_raises[JsonError]():
         _ = parse_json('{"a": 1.} ')  # missing fraction digits
-    with assert_raises[Error]():
+    with assert_raises[JsonError]():
         _ = parse_json('{"a": 1e}')  # missing exponent digits
-    with assert_raises[Error]():
+    with assert_raises[JsonError]():
         _ = parse_json('{"a": "line\nbreak"}')  # raw control char
-    with assert_raises[Error]():
+    with assert_raises[JsonError]():
         _ = parse_json('{"a": "\\uD800"}')  # unpaired high surrogate
-    with assert_raises[Error]():
+    with assert_raises[JsonError]():
         _ = parse_json('{"a": "\\uDC00"}')  # unpaired low surrogate
-    with assert_raises[Error]():
+    with assert_raises[JsonError]():
         _ = parse_json('{"a": 1} trailing')  # trailing token
 
-    # Verify line:col diagnostic in error message
+    # Verify structured line:col diagnostic and JsonErrorKind
     var res = try_parse_json('{\n  "ok": 1,\n  "bad": tru\n}')
-    var err_str = String(res^.take_error())
-    assert_true("3:10" in err_str)
+    var err = res^.take_error()
+    assert_equal(err.kind, JsonErrorKind.syntax)
+    assert_equal(err.line, 3)
+    assert_equal(err.column, 10)
+    assert_true("3:10" in String(err))
 
 
 def test_simd_utf8_and_eisel_lemire_floats() raises:
@@ -172,7 +177,7 @@ def test_simd_utf8_and_eisel_lemire_floats() raises:
         Byte(0xAF),
         Byte(ord('"')),
     ]
-    with assert_raises[Error]():
+    with assert_raises[JsonError]():
         _ = parse_json[Mode.strict](Span(bad_overlong))
 
     var bad_surrogate: List[Byte] = [
@@ -182,7 +187,7 @@ def test_simd_utf8_and_eisel_lemire_floats() raises:
         Byte(0x80),
         Byte(ord('"')),
     ]
-    with assert_raises[Error]():
+    with assert_raises[JsonError]():
         _ = parse_json[Mode.strict](Span(bad_surrogate))
 
     var bad_trunc: List[Byte] = [
@@ -191,7 +196,7 @@ def test_simd_utf8_and_eisel_lemire_floats() raises:
         Byte(0x82),
         Byte(ord('"')),
     ]
-    with assert_raises[Error]():
+    with assert_raises[JsonError]():
         _ = parse_json[Mode.strict](Span(bad_trunc))
 
     # Eisel-Lemire + Clinger + >19-digit fallback + subnormals + single-pass Eager
@@ -251,17 +256,17 @@ def test_stage1_boundary_and_cursor_pointer() raises:
 
     # Unescaped control character inside string past byte 64 rejected in Strict mode
     var bad_ctrl = '{"a":"' + pad55 + pad55 + "\x01" + pad55 + '"}'
-    with assert_raises[Error]():
+    with assert_raises[JsonError]():
         _ = parse_json[Mode.strict](bad_ctrl)
 
     # Unclosed string >= 128B rejected
     var bad_unclosed = '{"a":"' + pad55 + pad55 + pad55
-    with assert_raises[Error]():
+    with assert_raises[JsonError]():
         _ = parse_json[Mode.strict](bad_unclosed)
 
     # Trailing garbage >= 128B rejected in Strict mode
     var bad_trailing = '{"a":"' + pad55 + pad55 + pad55 + '"} 123'
-    with assert_raises[Error]():
+    with assert_raises[JsonError]():
         _ = parse_json[Mode.strict](bad_trailing)
 
     # Non-ASCII UTF-8 validation triggered via Stage-1 `has_non_ascii` on >= 128B inputs
@@ -278,7 +283,7 @@ def test_stage1_boundary_and_cursor_pointer() raises:
     bad_utf8_long.append(Byte(0xAF))
     bad_utf8_long.append(Byte(ord('"')))
     bad_utf8_long.append(Byte(ord("}")))
-    with assert_raises[Error]():
+    with assert_raises[JsonError]():
         _ = parse_json[Mode.strict](Span(bad_utf8_long))
 
     # --- 2. On-Demand JsonCursor & RFC 6901 JSON Pointer tests ---
@@ -351,7 +356,7 @@ def test_stage1_boundary_and_cursor_pointer() raises:
 
     # Escaped string rejects zero-copy `read_string_span`
     var c_esc = query_pointer(doc_src, "/items/1/name")
-    with assert_raises[Error]():
+    with assert_raises[JsonError]():
         _ = c_esc.read_string_span()
     assert_equal(c_esc.read_string(), "beta\nline")
 
@@ -450,9 +455,9 @@ def test_reusable_parsers_padded_and_unindexed_mode() raises:
     bad_bytes.append(Byte(ord('"')))
     bad_bytes.append(Byte(ord("}")))
     var pad_bad = PaddedJson(Span(bad_bytes))
-    with assert_raises[Error]():
+    with assert_raises[JsonError]():
         _ = cp_s.open_padded(pad_bad)
-    with assert_raises[Error]():
+    with assert_raises[JsonError]():
         _ = jp.parse_padded[Mode.strict](pad_bad)
 
 

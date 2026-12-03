@@ -8,6 +8,7 @@ inline 64-bit decoded scalars.
 from std.collections import ImmSpan, List, Span
 from std.memory import ImmPointer, MutPointer, Pointer, bitcast, unsafe_memcpy
 
+from ..error import JsonError, JsonErrorKind
 from ..result import Result
 from .decode import (
     decode_int64,
@@ -77,8 +78,11 @@ struct _Frame(TrivialRegisterPassable):
 
 @inline(.never)
 def _make_parse_error(
-    data: ImmSpan[Byte, _], byte_offset: Int, msg: StaticString
-) -> Error:
+    data: ImmSpan[Byte, _],
+    byte_offset: Int,
+    msg: StaticString,
+    kind: JsonErrorKind = .syntax,
+) -> JsonError:
     """Compute 1-based `line:col` lazily on the cold error path."""
     var ptr = data.unsafe_ptr()
     var limit = min(byte_offset, len(data))
@@ -89,7 +93,12 @@ def _make_parse_error(
             line += 1
             line_start = i + 1
     var col = (limit - line_start) + 1
-    return Error(t"JSON parse error at {line}:{col}: {msg}")
+    return JsonError(
+        t"JSON parse error at {line}:{col}: {msg}",
+        kind=kind,
+        line=line,
+        column=col,
+    )
 
 
 @inline(.always)
@@ -422,7 +431,11 @@ def _parse_tape_indexed[
                 )
             )
         if not meta.utf8_valid:
-            return .err(Error("JSON parse error: input is not valid UTF-8."))
+            return .err(
+                JsonError.invalid_utf8(
+                    "JSON parse error: input is not valid UTF-8."
+                )
+            )
 
     var n_toks = len(positions)
     if n_toks == 0:
@@ -470,7 +483,7 @@ def _parse_tape_indexed[
             if len(stack) >= MAX_JSON_DEPTH:
                 return .err(
                     _make_parse_error(
-                        data, pos, "Maximum nesting depth exceeded."
+                        data, pos, "Maximum nesting depth exceeded.", .max_depth
                     )
                 )
             nodes.append(
@@ -604,7 +617,7 @@ def _parse_tape_indexed[
             if len(stack) >= MAX_JSON_DEPTH:
                 return .err(
                     _make_parse_error(
-                        data, pos, "Maximum nesting depth exceeded."
+                        data, pos, "Maximum nesting depth exceeded.", .max_depth
                     )
                 )
             nodes.append(
@@ -1250,7 +1263,11 @@ def parse_tape[
 
     comptime if strict:
         if not is_valid_utf8_fast(data):
-            return .err(Error("JSON parse error: input is not valid UTF-8."))
+            return .err(
+                JsonError.invalid_utf8(
+                    "JSON parse error: input is not valid UTF-8."
+                )
+            )
 
     var n = len(data)
     var ptr = data.unsafe_ptr()
@@ -1291,7 +1308,7 @@ def parse_tape[
             if len(stack) >= MAX_JSON_DEPTH:
                 return .err(
                     _make_parse_error(
-                        data, pos, "Maximum nesting depth exceeded."
+                        data, pos, "Maximum nesting depth exceeded.", .max_depth
                     )
                 )
             nodes.append(
@@ -1389,7 +1406,7 @@ def parse_tape[
             if len(stack) >= MAX_JSON_DEPTH:
                 return .err(
                     _make_parse_error(
-                        data, pos, "Maximum nesting depth exceeded."
+                        data, pos, "Maximum nesting depth exceeded.", .max_depth
                     )
                 )
             nodes.append(

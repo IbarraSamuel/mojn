@@ -9,6 +9,7 @@ from std.collections import Array, ImmSpan
 from std.memory import ImmPointer, MaybeUninit, MutPointer, Pointer
 from std.utils import Variant
 
+from ..error import JsonError, JsonErrorKind
 from ..mode import Mode
 from ..tape.node import NO_NODE, Node, NodeKind
 from .attr import (
@@ -238,52 +239,108 @@ def _format_leaf_error[
     nodes_ptr: ImmPointer[Node, _],
     node_idx: UInt32,
     msg: StringSpan,
-) -> Error:
+    kind: JsonErrorKind = .type_mismatch,
+) -> JsonError:
     comptime if case .eager = mode:
-        return Error(t"{_JSON_ERR_PREFIX}$: {msg}")
+        return JsonError(t"{_JSON_ERR_PREFIX}$: {msg}", kind=kind)
     else:
         var line, col = _compute_node_line_col(doc_ptr, nodes_ptr, node_idx)
         if line > 0:
-            return Error(t"{_JSON_ERR_PREFIX}$ ({line}:{col}): {msg}")
-        return Error(t"{_JSON_ERR_PREFIX}$: {msg}")
+            return JsonError(
+                t"{_JSON_ERR_PREFIX}$ ({line}:{col}): {msg}",
+                kind=kind,
+                line=line,
+                column=col,
+            )
+        return JsonError(t"{_JSON_ERR_PREFIX}$: {msg}", kind=kind)
 
 
 @inline(.never)
-def _wrap_field_error(err: Error, field_name: StaticString) -> Error:
-    var s = String(err)
+def _wrap_field_error(err: JsonError, field_name: StaticString) -> JsonError:
+    var s = err.message
     var prefix = StringSpan(_JSON_ERR_PREFIX)
     if s.startswith(prefix):
         var rest = s[byte = prefix.byte_length() :]
         if rest.startswith("$."):
-            return Error(t"{_JSON_ERR_PREFIX}$.{field_name}.{rest[byte=2:]}")
+            return JsonError(
+                t"{_JSON_ERR_PREFIX}$.{field_name}.{rest[byte=2:]}",
+                kind=err.kind,
+                line=err.line,
+                column=err.column,
+            )
         if rest.startswith("$["):
-            return Error(t"{_JSON_ERR_PREFIX}$.{field_name}{rest[byte=1:]}")
+            return JsonError(
+                t"{_JSON_ERR_PREFIX}$.{field_name}{rest[byte=1:]}",
+                kind=err.kind,
+                line=err.line,
+                column=err.column,
+            )
         if rest.startswith("$"):
-            return Error(t"{_JSON_ERR_PREFIX}$.{field_name}{rest[byte=1:]}")
-    return Error(t"{_JSON_ERR_PREFIX}$.{field_name}: {s}")
+            return JsonError(
+                t"{_JSON_ERR_PREFIX}$.{field_name}{rest[byte=1:]}",
+                kind=err.kind,
+                line=err.line,
+                column=err.column,
+            )
+    return JsonError(
+        t"{_JSON_ERR_PREFIX}$.{field_name}: {s}",
+        kind=err.kind,
+        line=err.line,
+        column=err.column,
+    )
 
 
 @inline(.never)
-def _wrap_key_error(err: Error, key: StringSpan) -> Error:
-    var s = String(err)
+def _wrap_key_error(err: JsonError, key: StringSpan) -> JsonError:
+    var s = err.message
     var prefix = StringSpan(_JSON_ERR_PREFIX)
     if s.startswith(prefix):
         var rest = s[byte = prefix.byte_length() :]
         if rest.startswith("$."):
-            return Error(t"{_JSON_ERR_PREFIX}$.{key}.{rest[byte=2:]}")
+            return JsonError(
+                t"{_JSON_ERR_PREFIX}$.{key}.{rest[byte=2:]}",
+                kind=err.kind,
+                line=err.line,
+                column=err.column,
+            )
         if rest.startswith("$["):
-            return Error(t"{_JSON_ERR_PREFIX}$.{key}{rest[byte=1:]}")
+            return JsonError(
+                t"{_JSON_ERR_PREFIX}$.{key}{rest[byte=1:]}",
+                kind=err.kind,
+                line=err.line,
+                column=err.column,
+            )
         if rest.startswith("$"):
-            return Error(t"{_JSON_ERR_PREFIX}$.{key}{rest[byte=1:]}")
-    return Error(t"{_JSON_ERR_PREFIX}$.{key}: {s}")
+            return JsonError(
+                t"{_JSON_ERR_PREFIX}$.{key}{rest[byte=1:]}",
+                kind=err.kind,
+                line=err.line,
+                column=err.column,
+            )
+    return JsonError(
+        t"{_JSON_ERR_PREFIX}$.{key}: {s}",
+        kind=err.kind,
+        line=err.line,
+        column=err.column,
+    )
 
 
 @inline(.never)
-def _wrap_index_error(err: Error, index: Int) -> Error:
-    var s = String(err)
+def _wrap_index_error(err: JsonError, index: Int) -> JsonError:
+    var s = err.message
     var prefix = StringSpan(_JSON_ERR_PREFIX)
     if s.startswith(prefix):
         var rest = s[byte = prefix.byte_length() :]
         if rest.startswith("$"):
-            return Error(t"{_JSON_ERR_PREFIX}$[{index}]{rest[byte=1:]}")
-    return Error(t"{_JSON_ERR_PREFIX}$[{index}]: {s}")
+            return JsonError(
+                t"{_JSON_ERR_PREFIX}$[{index}]{rest[byte=1:]}",
+                kind=err.kind,
+                line=err.line,
+                column=err.column,
+            )
+    return JsonError(
+        t"{_JSON_ERR_PREFIX}$[{index}]: {s}",
+        kind=err.kind,
+        line=err.line,
+        column=err.column,
+    )

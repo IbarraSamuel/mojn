@@ -1,5 +1,6 @@
 """Fast, RFC 8259 compliant flat-tape JSON parser, zero-copy views, and reflection serde for Mojo."""
 
+from .error import JsonError, JsonErrorKind
 from .mode import Mode
 from .padded import PaddedJson
 from .parser import (

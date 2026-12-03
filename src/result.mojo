@@ -3,6 +3,8 @@
 from std.memory import forget_deinit
 from std.os import abort
 
+from .error import JsonError
+
 
 @fieldwise_init
 struct ScalarResult[T: TrivialRegisterPassable](TrivialRegisterPassable):
@@ -21,9 +23,9 @@ struct ScalarResult[T: TrivialRegisterPassable](TrivialRegisterPassable):
         return self._ok
 
     @inline(.always)
-    def take(self) raises -> Self.T:
+    def take(self) raises JsonError -> Self.T:
         if not self._ok:
-            raise Error("Invalid scalar value.")
+            raise JsonError.syntax("Invalid scalar value.")
         return self._val
 
     @inline(.always)
@@ -43,7 +45,7 @@ struct ScalarResult[T: TrivialRegisterPassable](TrivialRegisterPassable):
         return None
 
 
-__union Result[T: Movable, E: Movable & Writable & Deinitable = Error](
+__union Result[T: Movable, E: Movable & Writable & Deinitable = JsonError](
     not Deinitable else (
         "Result must be consumed via take(), unwrap_value(), forget(), or"
         " pattern matching"
@@ -106,11 +108,13 @@ __union Result[T: Movable, E: Movable & Writable & Deinitable = Error](
     @inline(.always)
     def take_error(
         deinit self,
-    ) raises -> Self.E where conforms_to(Self.T, Deinitable):
+    ) raises JsonError -> Self.E where conforms_to(Self.T, Deinitable):
         """Take the `err` payload or raise if `.ok`."""
         if case .ok(_) = self:
             self^.forget()
-            raise Error("Result holds an ok value, not an err.")
+            raise JsonError.type_mismatch(
+                "Result holds an ok value, not an err."
+            )
         return self^.unsafe_take_error()
 
     @inline(.always)

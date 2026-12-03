@@ -1314,7 +1314,7 @@ def py_query_pointer(
                         root_idx = ridx
         except e:
             err_msg = String(e)
-            if err_msg.startswith("Invalid RFC 6901"):
+            if e.kind == .invalid_pointer:
                 err_kind = 2
             else:
                 err_kind = 1

@@ -4,6 +4,7 @@ from std.bit import count_trailing_zeros
 from std.collections import Array, ImmSpan, Span
 from std.memory import ImmPointer, MutPointer, pack_bits, unsafe_memcpy
 
+from ..error import JsonError
 from ..result import Result, ScalarResult
 from .fast_float import decode_float64_fast
 from .lexer import _first_match_16, _parse_hex4_inline
@@ -178,7 +179,7 @@ def decode_string(raw: ImmSpan[Byte, _], flags: UInt8) -> Result[String]:
     var err_msg: StaticString = ""
     var written = _decode_string_to_buf_impl[True](raw, flags, dst, err_msg)
     if written < 0:
-        return .err(Error(err_msg))
+        return .err(JsonError.syntax(err_msg))
     out.resize(unsafe_uninit_length=written)
     return .ok(out^)
 
@@ -198,7 +199,7 @@ def decode_string_unchecked(raw: ImmSpan[Byte, _], flags: UInt8) -> String:
 
 def decode_string_to_writer[
     validate: Bool
-](raw: ImmSpan[Byte, _], flags: UInt8, mut w: Some[Writer]) raises:
+](raw: ImmSpan[Byte, _], flags: UInt8, mut w: Some[Writer]) raises JsonError:
     """Stream a decoded JSON string directly into `w` with zero heap allocation.
     """
     var n = len(raw)
@@ -237,7 +238,9 @@ def decode_string_to_writer[
         i += 1
         comptime if validate:
             if i >= n:
-                raise Error("Unterminated escape sequence in JSON string.")
+                raise JsonError.syntax(
+                    "Unterminated escape sequence in JSON string."
+                )
         var esc = src[unsafe_offset=i]
         i += 1
         match esc:
@@ -260,11 +263,15 @@ def decode_string_to_writer[
             case == Byte(ord("u")):
                 comptime if validate:
                     if i + 4 > n:
-                        raise Error("Truncated \\uXXXX escape in JSON string.")
+                        raise JsonError.syntax(
+                            "Truncated \\uXXXX escape in JSON string."
+                        )
                 var cp = _parse_hex4_inline(src, i)
                 comptime if validate:
                     if cp < 0:
-                        raise Error("Invalid hex digit in \\uXXXX escape.")
+                        raise JsonError.syntax(
+                            "Invalid hex digit in \\uXXXX escape."
+                        )
                 i += 4
                 if cp >= 0xD800 and cp <= 0xDBFF:
                     if (
@@ -278,17 +285,19 @@ def decode_string_to_writer[
                             i += 6
                         else:
                             comptime if validate:
-                                raise Error(
+                                raise JsonError.syntax(
                                     "Invalid low surrogate in JSON string."
                                 )
                     else:
                         comptime if validate:
-                            raise Error(
+                            raise JsonError.syntax(
                                 "Unpaired high surrogate in JSON string."
                             )
                 elif cp >= 0xDC00 and cp <= 0xDFFF:
                     comptime if validate:
-                        raise Error("Unpaired low surrogate in JSON string.")
+                        raise JsonError.syntax(
+                            "Unpaired low surrogate in JSON string."
+                        )
                 var tmp = Array[Byte, 4](fill=Byte(0))
                 var wlen = _write_utf8_cp(tmp.unsafe_ptr(), 0, UInt32(cp))
                 w.write_string(
@@ -300,7 +309,9 @@ def decode_string_to_writer[
                 )
             case _:
                 comptime if validate:
-                    raise Error("Invalid escape sequence in JSON string.")
+                    raise JsonError.syntax(
+                        "Invalid escape sequence in JSON string."
+                    )
                 var b_arr = Array[Byte, 1](fill=esc)
                 w.write_string(StringSpan(unsafe_from_utf8=Span(b_arr)))
 

@@ -30,6 +30,7 @@ from std.memory import (
 from std.sys.info import size_of
 from std.utils import Variant
 
+from ..error import JsonError
 from ..result import Result
 from ..tape.decode import (
     _decode_string_to_buf_impl,
@@ -124,19 +125,19 @@ struct _DirectReader[origin: ImmOrigin](Movable):
         return self.pos >= self.n
 
     @inline(.always)
-    def peek(self) raises -> Byte:
+    def peek(self) raises JsonError -> Byte:
         if self.pos >= self.n:
-            raise Error("Unexpected end of JSON input.")
+            raise JsonError.syntax("Unexpected end of JSON input.")
         return self.ptr[unsafe_offset=self.pos]
 
     @inline(.always)
-    def expect_byte(mut self, expected: Byte) raises:
+    def expect_byte(mut self, expected: Byte) raises JsonError:
         if self.pos < self.n and self.ptr[unsafe_offset=self.pos] == expected:
             self.pos += 1
             return
         self.skip_ws()
         if self.peek() != expected:
-            raise Error("Unexpected character in JSON.")
+            raise JsonError.syntax("Unexpected character in JSON.")
         self.pos += 1
 
     @inline(.always)
@@ -154,10 +155,10 @@ struct _DirectReader[origin: ImmOrigin](Movable):
         return True
 
     @inline(.always)
-    def parse_bool(mut self) raises -> Bool:
+    def parse_bool(mut self) raises JsonError -> Bool:
         self.skip_ws()
         if self.pos >= self.n:
-            raise Error("Expected JSON boolean.")
+            raise JsonError.type_mismatch("Expected JSON boolean.")
         var b = self.ptr[unsafe_offset=self.pos]
         if b == Byte(ord("t")):
             if self.pos + 4 <= self.n and bitcast[.uint32, 1](
@@ -171,16 +172,16 @@ struct _DirectReader[origin: ImmOrigin](Movable):
             ) == UInt32(0x65736C61):
                 self.pos += 5
                 return False
-        raise Error("Expected JSON boolean.")
+        raise JsonError.type_mismatch("Expected JSON boolean.")
 
     @inline(.always)
-    def parse_int64(mut self) raises -> Int64:
+    def parse_int64(mut self) raises JsonError -> Int64:
         self.skip_ws()
         var p = self.pos
         var n = self.n
         var ptr = self.ptr
         if p >= n:
-            raise Error("Expected JSON integer.")
+            raise JsonError.type_mismatch("Expected JSON integer.")
 
         var neg = False
         var b = ptr[unsafe_offset=p]
@@ -188,7 +189,7 @@ struct _DirectReader[origin: ImmOrigin](Movable):
             neg = True
             p += 1
             if p >= n:
-                raise Error("Expected JSON integer.")
+                raise JsonError.type_mismatch("Expected JSON integer.")
             b = ptr[unsafe_offset=p]
 
         if b == Byte(ord("0")):
@@ -201,12 +202,12 @@ struct _DirectReader[origin: ImmOrigin](Movable):
                     or nb == Byte(ord("e"))
                     or nb == Byte(ord("E"))
                 ):
-                    raise Error("Expected JSON integer.")
+                    raise JsonError.type_mismatch("Expected JSON integer.")
             self.pos = p
             return Int64(0)
 
         if b < Byte(ord("1")) or b > Byte(ord("9")):
-            raise Error("Expected JSON integer.")
+            raise JsonError.type_mismatch("Expected JSON integer.")
 
         var num_start = p
         var acc = UInt64(b - Byte(ord("0")))
@@ -230,7 +231,7 @@ struct _DirectReader[origin: ImmOrigin](Movable):
                     or nb == Byte(ord("e"))
                     or nb == Byte(ord("E"))
                 ):
-                    raise Error("Expected JSON integer.")
+                    raise JsonError.type_mismatch("Expected JSON integer.")
                 self.pos = p
                 return Int64(UInt64(0) - acc) if neg else Int64(acc)
             acc = acc * 10 + UInt64(d)
@@ -251,11 +252,13 @@ struct _DirectReader[origin: ImmOrigin](Movable):
                     or nb == Byte(ord("e"))
                     or nb == Byte(ord("E"))
                 ):
-                    raise Error("Expected JSON integer.")
+                    raise JsonError.type_mismatch("Expected JSON integer.")
                 break
             var d = UInt64(d_byte)
             if acc > lim_div10 or (acc == lim_div10 and d > lim_mod10):
-                raise Error("JSON integer out of Int64 range.")
+                raise JsonError.range_overflow(
+                    "JSON integer out of Int64 range."
+                )
             acc = acc * 10 + d
             p += 1
 
@@ -267,13 +270,13 @@ struct _DirectReader[origin: ImmOrigin](Movable):
         return Int64(acc)
 
     @inline(.always)
-    def parse_uint64(mut self) raises -> UInt64:
+    def parse_uint64(mut self) raises JsonError -> UInt64:
         self.skip_ws()
         var p = self.pos
         var n = self.n
         var ptr = self.ptr
         if p >= n:
-            raise Error("Expected JSON unsigned integer.")
+            raise JsonError.type_mismatch("Expected JSON unsigned integer.")
 
         var b = ptr[unsafe_offset=p]
         if b == Byte(ord("0")):
@@ -286,12 +289,14 @@ struct _DirectReader[origin: ImmOrigin](Movable):
                     or nb == Byte(ord("e"))
                     or nb == Byte(ord("E"))
                 ):
-                    raise Error("Expected JSON unsigned integer.")
+                    raise JsonError.type_mismatch(
+                        "Expected JSON unsigned integer."
+                    )
             self.pos = p
             return UInt64(0)
 
         if b < Byte(ord("1")) or b > Byte(ord("9")):
-            raise Error("Expected JSON unsigned integer.")
+            raise JsonError.type_mismatch("Expected JSON unsigned integer.")
 
         var num_start = p
         var acc = UInt64(b - Byte(ord("0")))
@@ -308,7 +313,9 @@ struct _DirectReader[origin: ImmOrigin](Movable):
                     or nb == Byte(ord("e"))
                     or nb == Byte(ord("E"))
                 ):
-                    raise Error("Expected JSON unsigned integer.")
+                    raise JsonError.type_mismatch(
+                        "Expected JSON unsigned integer."
+                    )
                 self.pos = p
                 return acc
             acc = acc * 10 + UInt64(d)
@@ -325,13 +332,17 @@ struct _DirectReader[origin: ImmOrigin](Movable):
                     or nb == Byte(ord("e"))
                     or nb == Byte(ord("E"))
                 ):
-                    raise Error("Expected JSON unsigned integer.")
+                    raise JsonError.type_mismatch(
+                        "Expected JSON unsigned integer."
+                    )
                 break
             var d = UInt64(d_byte)
             if acc > _U64_MAX_DIV10 or (
                 acc == _U64_MAX_DIV10 and d > _U64_MAX_MOD10
             ):
-                raise Error("JSON integer out of UInt64 range.")
+                raise JsonError.range_overflow(
+                    "JSON integer out of UInt64 range."
+                )
             acc = acc * 10 + d
             p += 1
 
@@ -339,16 +350,16 @@ struct _DirectReader[origin: ImmOrigin](Movable):
         return acc
 
     @inline(.always)
-    def parse_float64(mut self) raises -> Float64:
+    def parse_float64(mut self) raises JsonError -> Float64:
         self.skip_ws()
         var val, end, ok = parse_float64_at(self.ptr, self.pos, self.n)
         if not ok:
-            raise Error("Expected JSON number.")
+            raise JsonError.type_mismatch("Expected JSON number.")
         self.pos = end
         return val
 
     @inline(.always)
-    def parse_raw_string(mut self) raises -> Tuple[Int, Int, Bool]:
+    def parse_raw_string(mut self) raises JsonError -> Tuple[Int, Int, Bool]:
         """Scan a JSON string and return `(content_start, content_len, has_escape)`.
         """
         self.expect_byte(Byte(ord('"')))
@@ -358,7 +369,7 @@ struct _DirectReader[origin: ImmOrigin](Movable):
             self.ptr, self.pos, self.n, has_esc, err_pos
         )
         if close_q < 0:
-            raise Error("Unterminated or invalid JSON string.")
+            raise JsonError.syntax("Unterminated or invalid JSON string.")
         var s_start = self.pos
         var s_len = close_q - s_start
         self.pos = close_q + 1
@@ -367,7 +378,7 @@ struct _DirectReader[origin: ImmOrigin](Movable):
     @inline(.never)
     def _parse_escaped_string_from(
         mut self, start: Int, first_bs: Int
-    ) raises -> String:
+    ) raises JsonError -> String:
         """Single-pass fused SIMD copy + LUT escape decode into stack buffer (heap spill >512B).
         """
         var ptr = self.ptr
@@ -400,7 +411,9 @@ struct _DirectReader[origin: ImmOrigin](Movable):
             # At entry to this iteration, `ptr[p] == '\\'`.
             p += 1
             if p >= n:
-                raise Error("Unterminated escape sequence in JSON string.")
+                raise JsonError.syntax(
+                    "Unterminated escape sequence in JSON string."
+                )
             if op + 32 > cap:
                 var new_cap = max(cap * 2, op + 128)
                 if not using_spill:
@@ -426,10 +439,12 @@ struct _DirectReader[origin: ImmOrigin](Movable):
                 op += 1
             elif esc == 1:
                 if p + 4 > n:
-                    raise Error("Truncated \\u escape in JSON string.")
+                    raise JsonError.syntax(
+                        "Truncated \\u escape in JSON string."
+                    )
                 var cp = _parse_hex4_inline(ptr, p)
                 if cp < 0:
-                    raise Error("Invalid hex digits in \\u escape.")
+                    raise JsonError.syntax("Invalid hex digits in \\u escape.")
                 p += 4
                 if cp >= 0xD800 and cp <= 0xDBFF:
                     if (
@@ -437,21 +452,29 @@ struct _DirectReader[origin: ImmOrigin](Movable):
                         or ptr[unsafe_offset=p] != Byte(ord("\\"))
                         or ptr[unsafe_offset=p + 1] != Byte(ord("u"))
                     ):
-                        raise Error("Unpaired high surrogate in JSON string.")
+                        raise JsonError.syntax(
+                            "Unpaired high surrogate in JSON string."
+                        )
                     var lo = _parse_hex4_inline(ptr, p + 2)
                     if lo < 0xDC00 or lo > 0xDFFF:
-                        raise Error("Invalid low surrogate in JSON string.")
+                        raise JsonError.syntax(
+                            "Invalid low surrogate in JSON string."
+                        )
                     p += 6
                     var scalar = UInt32(
                         0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00)
                     )
                     op = _write_utf8_cp(dst, op, scalar)
                 elif cp >= 0xDC00 and cp <= 0xDFFF:
-                    raise Error("Unexpected lone low surrogate in JSON string.")
+                    raise JsonError.syntax(
+                        "Unexpected lone low surrogate in JSON string."
+                    )
                 else:
                     op = _write_utf8_cp(dst, op, UInt32(cp))
             else:
-                raise Error("Invalid escape character in JSON string.")
+                raise JsonError.syntax(
+                    "Invalid escape character in JSON string."
+                )
 
             # Fused speculative 16-byte SIMD copy-while-scanning until next `"`, `\`, or ctrl.
             while p + 16 <= n:
@@ -515,7 +538,9 @@ struct _DirectReader[origin: ImmOrigin](Movable):
                 if b == Byte(ord("\\")):
                     break
                 if b < Byte(0x20):
-                    raise Error("Unescaped control character in JSON string.")
+                    raise JsonError.syntax(
+                        "Unescaped control character in JSON string."
+                    )
                 if op + 1 > cap:
                     var new_cap = max(cap * 2, op + 128)
                     if not using_spill:
@@ -538,10 +563,10 @@ struct _DirectReader[origin: ImmOrigin](Movable):
                 p += 1
 
             if p >= n:
-                raise Error("Unterminated JSON string.")
+                raise JsonError.syntax("Unterminated JSON string.")
 
     @inline(.always)
-    def parse_string(mut self) raises -> String:
+    def parse_string(mut self) raises JsonError -> String:
         """Single-pass SIMD JSON string parser (zero-escape fast path + fused unescape).
         """
         self.expect_byte(Byte(ord('"')))
@@ -572,28 +597,30 @@ struct _DirectReader[origin: ImmOrigin](Movable):
             if b == Byte(ord("\\")):
                 return self._parse_escaped_string_from(start, p)
             if b < Byte(0x20):
-                raise Error("Unescaped control character in JSON string.")
+                raise JsonError.syntax(
+                    "Unescaped control character in JSON string."
+                )
             p += 1
-        raise Error("Unterminated or invalid JSON string.")
+        raise JsonError.syntax("Unterminated or invalid JSON string.")
 
     @inline(.always)
-    def parse_string_span(mut self) raises -> StringSpan[Self.origin]:
+    def parse_string_span(mut self) raises JsonError -> StringSpan[Self.origin]:
         """Borrow an unescaped JSON string as a zero-copy `StringSpan`."""
         var s_start, s_len, has_esc = self.parse_raw_string()
         if has_esc:
-            raise Error(
+            raise JsonError.type_mismatch(
                 "Cannot borrow zero-copy StringSpan from escaped JSON string."
             )
         return StringSpan(unsafe_from_utf8=self.data[s_start : s_start + s_len])
 
-    def skip_value(mut self) raises:
+    def skip_value(mut self) raises JsonError:
         self.skip_ws()
         var b = self.peek()
         if b == Byte(ord('"')):
             _ = self.parse_raw_string()
         elif b == Byte(ord("{")):
             if self.depth >= _MAX_DIRECT_DEPTH:
-                raise Error("Maximum JSON nesting depth exceeded.")
+                raise JsonError.max_depth()
             self.depth += 1
             self.pos += 1
             self.skip_ws()
@@ -616,10 +643,12 @@ struct _DirectReader[origin: ImmOrigin](Movable):
                     self.depth -= 1
                     return
                 else:
-                    raise Error("Expected ',' or '}' in JSON object.")
+                    raise JsonError.syntax(
+                        "Expected ',' or '}' in JSON object."
+                    )
         elif b == Byte(ord("[")):
             if self.depth >= _MAX_DIRECT_DEPTH:
-                raise Error("Maximum JSON nesting depth exceeded.")
+                raise JsonError.max_depth()
             self.depth += 1
             self.pos += 1
             self.skip_ws()
@@ -640,7 +669,7 @@ struct _DirectReader[origin: ImmOrigin](Movable):
                     self.depth -= 1
                     return
                 else:
-                    raise Error("Expected ',' or ']' in JSON array.")
+                    raise JsonError.syntax("Expected ',' or ']' in JSON array.")
         elif (
             self.consume_literal("true")
             or self.consume_literal("false")
@@ -654,7 +683,7 @@ struct _DirectReader[origin: ImmOrigin](Movable):
                 self.ptr, self.pos, self.n, is_float, err_pos
             )
             if end < 0:
-                raise Error("Unexpected token in JSON.")
+                raise JsonError.syntax("Unexpected token in JSON.")
             self.pos = end
 
 
@@ -765,7 +794,7 @@ def _match_quoted_key_colon[
 @inline(.always)
 def _key_matches_comptime[
     target: StaticString
-](raw: ImmSpan[Byte, _], has_esc: Bool) raises -> Bool:
+](raw: ImmSpan[Byte, _], has_esc: Bool) raises JsonError -> Bool:
     comptime TLEN = len(target.as_bytes())
     if not has_esc:
         if len(raw) != TLEN:
@@ -818,7 +847,7 @@ def _key_matches_comptime[
 @inline(.never)
 def _key_matches_escaped_slow(
     raw: ImmSpan[Byte, _], target: StaticString
-) raises -> Bool:
+) raises JsonError -> Bool:
     var tb = target.as_bytes()
     if len(raw) <= 256:
         var buf = Array[Byte, 256](uninitialized=True)
@@ -827,7 +856,7 @@ def _key_matches_escaped_slow(
             raw, NodeFlags.has_escape, buf.unsafe_ptr(), err_msg
         )
         if written < 0:
-            raise Error(err_msg)
+            raise JsonError.syntax(err_msg)
         return written == len(tb) and _bytes_equal(
             buf.unsafe_ptr(), tb.unsafe_ptr(), len(tb)
         )
@@ -854,7 +883,7 @@ def _assign_parsed_field[
     struct_ptr: MutPointer[T, _],
     mut initialized: Array[UInt64, N],
     primary_s: StaticString,
-) raises:
+) raises JsonError:
     comptime r = reflect[T]
     comptime FT = r.field_types()[fi]
     comptime assert conforms_to(FT, Movable & Deinitable)
@@ -970,9 +999,9 @@ def _build_u16_phash[
 
 def _direct_parse_struct[
     T: Movable & Deinitable
-](mut reader: _DirectReader[_]) raises -> T:
+](mut reader: _DirectReader[_]) raises JsonError -> T:
     if reader.depth >= _MAX_DIRECT_DEPTH:
-        raise Error("Maximum JSON nesting depth exceeded.")
+        raise JsonError.max_depth()
     reader.expect_byte(Byte(ord("{")))
     reader.depth += 1
 
@@ -1082,7 +1111,9 @@ def _direct_parse_struct[
                     )
                     fast_count = 0
                 else:
-                    raise Error("Expected ',' or '}' in JSON object.")
+                    raise JsonError.syntax(
+                        "Expected ',' or '}' in JSON object."
+                    )
             elif fast_count > 0:
                 initialized[0] = (UInt64(1) << UInt64(fast_count)) - 1
                 var expected_after_fast = fast_count
@@ -1093,7 +1124,9 @@ def _direct_parse_struct[
                     ] <= Byte(0x20):
                         reader.skip_ws()
                     if reader.peek() != Byte(ord("}")):
-                        raise Error("Expected ',' or '}' in JSON object.")
+                        raise JsonError.syntax(
+                            "Expected ',' or '}' in JSON object."
+                        )
                     reader.pos += 1
                     need_general_loop = False
                 _ = expected_after_fast
@@ -1249,7 +1282,9 @@ def _direct_parse_struct[
                                 ).take() if k_esc else String(
                                     StringSpan(unsafe_from_utf8=k_raw)
                                 )
-                                raise Error(t"Unknown JSON field '{kstr}'.")
+                                raise JsonError.unknown_field(
+                                    t"Unknown JSON field '{kstr}'."
+                                )
                             reader.skip_value()
 
                     if reader.pos < reader.n and reader.ptr[
@@ -1263,7 +1298,9 @@ def _direct_parse_struct[
                         reader.pos += 1
                         break
                     else:
-                        raise Error("Expected ',' or '}' in JSON object.")
+                        raise JsonError.syntax(
+                            "Expected ',' or '}' in JSON object."
+                        )
 
         # Populate skipped, Optional, or defaulted missing fields.
         comptime _ALL_POPULATED_FAST = (
@@ -1316,7 +1353,7 @@ def _direct_parse_struct[
                         initialized[word] |= bit
                     else:
                         comptime PRIMARY = _effective_field_name[T, fi]()
-                        raise Error(
+                        raise JsonError.missing_field(
                             t"Missing required JSON field"
                             t" '{materialize[PRIMARY]()}'."
                         )
@@ -1336,7 +1373,7 @@ def _direct_parse_struct[
 
 def _direct_parse[
     T: Movable & Deinitable
-](mut reader: _DirectReader[_]) raises -> T:
+](mut reader: _DirectReader[_]) raises JsonError -> T:
     comptime r = reflect[T]
     comptime bname = r.base_name()
 
@@ -1350,17 +1387,23 @@ def _direct_parse[
         case == Int32:
             var v = reader.parse_int64()
             if v < -2147483648 or v > 2147483647:
-                raise Error("JSON integer out of Int32 range.")
+                raise JsonError.range_overflow(
+                    "JSON integer out of Int32 range."
+                )
             return rebind_var[T](Int32(v))
         case == Int16:
             var v = reader.parse_int64()
             if v < -32768 or v > 32767:
-                raise Error("JSON integer out of Int16 range.")
+                raise JsonError.range_overflow(
+                    "JSON integer out of Int16 range."
+                )
             return rebind_var[T](Int16(v))
         case == Int8:
             var v = reader.parse_int64()
             if v < -128 or v > 127:
-                raise Error("JSON integer out of Int8 range.")
+                raise JsonError.range_overflow(
+                    "JSON integer out of Int8 range."
+                )
             return rebind_var[T](Int8(v))
         case == UInt:
             return rebind_var[T](UInt(reader.parse_uint64()))
@@ -1369,17 +1412,23 @@ def _direct_parse[
         case == UInt32:
             var v = reader.parse_uint64()
             if v > 4294967295:
-                raise Error("JSON integer out of UInt32 range.")
+                raise JsonError.range_overflow(
+                    "JSON integer out of UInt32 range."
+                )
             return rebind_var[T](UInt32(v))
         case == UInt16:
             var v = reader.parse_uint64()
             if v > 65535:
-                raise Error("JSON integer out of UInt16 range.")
+                raise JsonError.range_overflow(
+                    "JSON integer out of UInt16 range."
+                )
             return rebind_var[T](UInt16(v))
         case == UInt8:
             var v = reader.parse_uint64()
             if v > 255:
-                raise Error("JSON integer out of UInt8 range.")
+                raise JsonError.range_overflow(
+                    "JSON integer out of UInt8 range."
+                )
             return rebind_var[T](UInt8(v))
         case == Float64:
             return rebind_var[T](reader.parse_float64())
@@ -1413,7 +1462,7 @@ def _direct_parse[
         return rebind_var[T](some_val^)
     elif bname == "List":
         if reader.depth >= _MAX_DIRECT_DEPTH:
-            raise Error("Maximum JSON nesting depth exceeded.")
+            raise JsonError.max_depth()
         comptime assert conforms_to(T, IterableOwned)
         comptime RawElem = downcast[T, IterableOwned].IteratorOwnedType.Element
         comptime assert conforms_to(RawElem, Movable & Deinitable)
@@ -1449,7 +1498,9 @@ def _direct_parse[
                         reader.pos += 1
                         break
                     else:
-                        raise Error("Expected ',' or ']' in JSON array.")
+                        raise JsonError.syntax(
+                            "Expected ',' or ']' in JSON array."
+                        )
         except err:
             reader.depth -= 1
             raise err^
@@ -1457,7 +1508,7 @@ def _direct_parse[
         return rebind_var[T](items^)
     elif bname == "Array":
         if reader.depth >= _MAX_DIRECT_DEPTH:
-            raise Error("Maximum JSON nesting depth exceeded.")
+            raise JsonError.max_depth()
         comptime assert conforms_to(T, IterableOwned)
         comptime RawElem = downcast[T, IterableOwned].IteratorOwnedType.Element
         comptime assert conforms_to(RawElem, Movable & Deinitable)
@@ -1477,7 +1528,9 @@ def _direct_parse[
             else:
                 while True:
                     if idx >= N:
-                        raise Error(t"JSON array exceeds fixed length {N}.")
+                        raise JsonError.type_mismatch(
+                            t"JSON array exceeds fixed length {N}."
+                        )
                     try:
                         base_ptr.unsafe_offset(idx).unsafe_write(
                             _direct_parse[Elem](reader)
@@ -1493,9 +1546,13 @@ def _direct_parse[
                         reader.pos += 1
                         break
                     else:
-                        raise Error("Expected ',' or ']' in JSON array.")
+                        raise JsonError.syntax(
+                            "Expected ',' or ']' in JSON array."
+                        )
             if idx != N:
-                raise Error(t"Expected JSON array of length {N}, got {idx}.")
+                raise JsonError.type_mismatch(
+                    t"Expected JSON array of length {N}, got {idx}."
+                )
         except err:
             reader.depth -= 1
             _destroy_partial_array(base_ptr, idx)
@@ -1505,7 +1562,7 @@ def _direct_parse[
         return rebind_var[T](storage^.unsafe_assume_init())
     elif bname == "Set":
         if reader.depth >= _MAX_DIRECT_DEPTH:
-            raise Error("Maximum JSON nesting depth exceeded.")
+            raise JsonError.max_depth()
         comptime assert conforms_to(T, Iterable)
         comptime RawElem = downcast[T, Iterable].IteratorType[
             origin_of()
@@ -1541,7 +1598,9 @@ def _direct_parse[
                         reader.pos += 1
                         break
                     else:
-                        raise Error("Expected ',' or ']' in JSON array.")
+                        raise JsonError.syntax(
+                            "Expected ',' or ']' in JSON array."
+                        )
         except err:
             reader.depth -= 1
             raise err^
@@ -1549,7 +1608,7 @@ def _direct_parse[
         return rebind_var[T](out^)
     elif bname == "Dict":
         if reader.depth >= _MAX_DIRECT_DEPTH:
-            raise Error("Maximum JSON nesting depth exceeded.")
+            raise JsonError.max_depth()
         comptime assert conforms_to(T, Iterable)
         comptime K = _DictKeyType[downcast[T, Iterable]]
         comptime V = _DictValType[downcast[T, Iterable]]
@@ -1581,7 +1640,9 @@ def _direct_parse[
                         reader.pos += 1
                         break
                     else:
-                        raise Error("Expected ',' or '}' in JSON object.")
+                        raise JsonError.syntax(
+                            "Expected ',' or '}' in JSON object."
+                        )
         except err:
             reader.depth -= 1
             raise err^
@@ -1589,7 +1650,7 @@ def _direct_parse[
         return rebind_var[T](out^)
     elif conforms_to(T, __TupleLike):
         if reader.depth >= _MAX_DIRECT_DEPTH:
-            raise Error("Maximum JSON nesting depth exceeded.")
+            raise JsonError.max_depth()
         comptime TupT = downcast[T, __TupleLike & Movable & Deinitable]
         comptime elts = TypeList[Trait=AnyType, TupT.__element_types]()
         reader.expect_byte(Byte(ord("[")))
@@ -1637,7 +1698,7 @@ def _direct_parse[
                         downcast[T, __Union & Movable & Deinitable], ci
                     ](rebind_var[downcast[CaseT, Movable]](empty^))
                 )
-        raise Error(t"Unknown enum variant '{s}'.")
+        raise JsonError.type_mismatch(t"Unknown enum variant '{s}'.")
     elif conforms_to(T, _VariantConstructible) or conforms_to(T, __Union):
         # Backtrack over the current value slice and delegate to the tape view
         # so tagged/untagged unions and OneOf alternatives evaluate cleanly.
@@ -1670,23 +1731,25 @@ def _direct_parse[
 
 def from_json[
     T: Movable & Deinitable, *, validate_utf8: Bool = True
-](raw: ImmSpan[Byte, _]) raises -> T:
+](raw: ImmSpan[Byte, _]) raises JsonError -> T:
     """Fast-path zero-tape JSON deserializer directly into `T` from UTF-8 bytes.
     """
     comptime if validate_utf8:
         if not is_valid_utf8_fast(raw):
-            raise Error("JSON parse error: input is not valid UTF-8.")
+            raise JsonError.invalid_utf8(
+                "JSON parse error: input is not valid UTF-8."
+            )
     var reader = _DirectReader(raw)
     var result = _direct_parse[T](reader)
     reader.skip_ws()
     if not reader.eof():
-        raise Error("Unexpected trailing content in JSON.")
+        raise JsonError.syntax("Unexpected trailing content in JSON.")
     return result^
 
 
 def from_json[
     T: Movable & Deinitable, *, validate_utf8: Bool = False
-](raw: StringSpan) raises -> T:
+](raw: StringSpan) raises JsonError -> T:
     """Fast-path zero-tape JSON deserializer directly into `T` from a `StringSpan`.
     """
     return from_json[T, validate_utf8=validate_utf8](raw.as_bytes())

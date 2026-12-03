@@ -10,6 +10,8 @@ from std.testing import (
 )
 
 from mojn import (
+    JsonError,
+    JsonErrorKind,
     OneOf,
     from_json,
     json_attr,
@@ -120,11 +122,11 @@ def test_struct_attrs_direct_and_tape() raises:
     assert_equal(round_trip, b1)
 
     # deny_unknown_fields rejects unknown keys on both paths
-    with assert_raises[Error]():
+    with assert_raises[JsonError]():
         _ = from_json[BrandRecord](
             '{"serialNumber":1,"displayName":"X","oops":9}'
         )
-    with assert_raises[Error]():
+    with assert_raises[JsonError]():
         _ = parse_json('{"serialNumber":1,"displayName":"X","oops":9}').take[
             BrandRecord
         ]()
@@ -216,8 +218,9 @@ def test_pretty_printing_and_try_from_json() raises:
     assert_equal(back, ep)
 
     var bad = try_from_json[TcpEndpoint]('{"host":"only"}')
-    var bad_err = String(bad^.take_error())
-    assert_true("port" in bad_err)
+    var bad_err = bad^.take_error()
+    assert_equal(bad_err.kind, JsonErrorKind.missing_field)
+    assert_true("port" in String(bad_err))
 
 
 @fieldwise_init
@@ -281,15 +284,15 @@ def test_numeric_formatting_and_direct_edge_cases() raises:
     assert_equal(to_json(sp), '"hello \\"world\\""')
 
     # Strict single-pass integer grammar rejections in direct from_json
-    with assert_raises[Error]():
+    with assert_raises[JsonError]():
         _ = from_json[Int64]("01")
-    with assert_raises[Error]():
+    with assert_raises[JsonError]():
         _ = from_json[Int64]("1.0")
-    with assert_raises[Error]():
+    with assert_raises[JsonError]():
         _ = from_json[Int64]("1e2")
-    with assert_raises[Error]():
+    with assert_raises[JsonError]():
         _ = from_json[Int64]("9223372036854775808")
-    with assert_raises[Error]():
+    with assert_raises[JsonError]():
         _ = from_json[UInt64]("18446744073709551616")
 
 
@@ -347,7 +350,7 @@ def test_direct_unrolled_fast_path_and_borrowed_string_span() raises:
         '{"id":1,"name":"line1\\nline2","tag":"x","active":true}'
     )
     var esc_sp = StringSpan(esc_src)
-    with assert_raises[Error]():
+    with assert_raises[JsonError]():
         _ = from_json[BorrowedRec[esc_sp.origin]](esc_sp)
 
     # 2. Unrolled fast-path bail-out edge cases
@@ -376,11 +379,11 @@ def test_direct_unrolled_fast_path_and_borrowed_string_span() raises:
     assert_equal(with_extra, OptTailRec(3, "x", Optional[String](None), 1))
 
     # deny_unknown_fields rejects trailing extra field after full unrolled match
-    with assert_raises[Error]():
+    with assert_raises[JsonError]():
         _ = from_json[StrictPair]('{"a":1,"b":"ok","extra":true}')
 
     # Mid-fast-path type error cleanly destroys already-initialized String fields
-    with assert_raises[Error]():
+    with assert_raises[JsonError]():
         _ = from_json[OptTailRec]('{"id":1,"label":"owned_string","note":123}')
 
     # Long escaped string (> 512B) exercises stack-to-heap spill in fused unescaper

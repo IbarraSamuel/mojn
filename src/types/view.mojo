@@ -10,6 +10,7 @@ from std.memory import ImmPointer, MaybeUninit, Pointer
 from std.os import abort
 from std.utils import Variant
 
+from ..error import JsonError, JsonErrorKind
 from ..mode import Mode
 from ..result import Result
 from ..tape.decode import (
@@ -618,7 +619,7 @@ struct Json[
         """Zero-copy borrowed string span (guaranteed O(1) in `Mode.eager`)."""
         return self._unchecked_str()
 
-    def write_string_to(self, mut w: Some[Writer]) raises:
+    def write_string_to(self, mut w: Some[Writer]) raises JsonError:
         """Stream decoded string directly to `w` without heap allocation."""
         if self.node_idx == NO_NODE or self._node().kind != NodeKind.string:
             raise _format_leaf_error[Self.mode](
@@ -717,7 +718,7 @@ struct Json[
 
     # --- Checked Extraction & Compile-Time Reflection (`take[T]()`) ---
 
-    def _take_int64(self) raises -> Int64:
+    def _take_int64(self) raises JsonError -> Int64:
         if self.node_idx == NO_NODE or self._node().kind != NodeKind.integer:
             raise _format_leaf_error[Self.mode](
                 self.doc_ptr,
@@ -732,6 +733,7 @@ struct Json[
                     self.nodes_ptr,
                     self.node_idx,
                     "JSON integer overflows Int64.",
+                    .range_overflow,
                 )
             return Int64(self._node().unpack_u64())
         var r = decode_int64(self._raw_bytes())
@@ -741,10 +743,11 @@ struct Json[
                 self.nodes_ptr,
                 self.node_idx,
                 "JSON integer out of Int64 range.",
+                .range_overflow,
             )
         return r.unsafe_take_value()
 
-    def _take_uint64(self) raises -> UInt64:
+    def _take_uint64(self) raises JsonError -> UInt64:
         if self.node_idx == NO_NODE or self._node().kind != NodeKind.integer:
             raise _format_leaf_error[Self.mode](
                 self.doc_ptr,
@@ -763,6 +766,7 @@ struct Json[
                     self.nodes_ptr,
                     self.node_idx,
                     "Negative JSON integer cannot convert to unsigned.",
+                    .range_overflow,
                 )
             return raw
         var r = decode_uint64(self._raw_bytes())
@@ -772,10 +776,11 @@ struct Json[
                 self.nodes_ptr,
                 self.node_idx,
                 "JSON integer out of UInt64 range.",
+                .range_overflow,
             )
         return r.unsafe_take_value()
 
-    def _take_float64(self) raises -> Float64:
+    def _take_float64(self) raises JsonError -> Float64:
         if self.node_idx == NO_NODE:
             raise _format_leaf_error[Self.mode](
                 self.doc_ptr,
@@ -812,7 +817,7 @@ struct Json[
             self.doc_ptr, self.nodes_ptr, self.node_idx, "Expected JSON number."
         )
 
-    def _take_string(self) raises -> String:
+    def _take_string(self) raises JsonError -> String:
         if self.node_idx == NO_NODE or self._node().kind != NodeKind.string:
             raise _format_leaf_error[Self.mode](
                 self.doc_ptr,
@@ -830,11 +835,12 @@ struct Json[
                     self.nodes_ptr,
                     self.node_idx,
                     String(res^.unsafe_take_error()),
+                    .syntax,
                 )
             return res^.unsafe_take_value()
         return decode_string_unchecked(self._raw_bytes(), self._node().flags)
 
-    def _take_struct[T: Movable & Deinitable](self) raises -> T:
+    def _take_struct[T: Movable & Deinitable](self) raises JsonError -> T:
         if self.node_idx == NO_NODE or self._node().kind != NodeKind.object:
             raise _format_leaf_error[Self.mode](
                 self.doc_ptr,
@@ -856,6 +862,7 @@ struct Json[
                             self.nodes_ptr,
                             child.node_idx,
                             String(t"Unknown field '{kspan}'."),
+                            .unknown_field,
                         )
                 else:
                     var k = child.key()
@@ -865,6 +872,7 @@ struct Json[
                             self.nodes_ptr,
                             child.node_idx,
                             String(t"Unknown field '{k}'."),
+                            .unknown_field,
                         )
 
         comptime r = reflect[T]
@@ -961,6 +969,7 @@ struct Json[
                                 String(
                                     t"Missing required field '{primary_s}'."
                                 ),
+                                .missing_field,
                             )
                 init_count += 1
         except err:
@@ -975,7 +984,7 @@ struct Json[
         values: _MLIR.KGENParamListType[Trait],
         //,
         ts: TypeList[Trait=Trait, values],
-    ](self) raises -> Variant[*ts]:
+    ](self) raises JsonError -> Variant[*ts]:
         comptime for i in range(ts.length):
             comptime Alt = ts[i]
             comptime assert conforms_to(Alt, Movable & Deinitable)
@@ -991,7 +1000,7 @@ struct Json[
             "JSON value did not match any variant alternative.",
         )
 
-    def take[T: Movable & Deinitable](self) raises -> T:
+    def take[T: Movable & Deinitable](self) raises JsonError -> T:
         """Checked typed extraction / reflection deserialization into `T`."""
         comptime r = reflect[T]
         comptime bname = r.base_name()
@@ -1021,6 +1030,7 @@ struct Json[
                         self.nodes_ptr,
                         self.node_idx,
                         "JSON integer out of Int32 range.",
+                        .range_overflow,
                     )
                 return rebind_var[T](Int32(v))
             case == Int16:
@@ -1031,6 +1041,7 @@ struct Json[
                         self.nodes_ptr,
                         self.node_idx,
                         "JSON integer out of Int16 range.",
+                        .range_overflow,
                     )
                 return rebind_var[T](Int16(v))
             case == Int8:
@@ -1041,6 +1052,7 @@ struct Json[
                         self.nodes_ptr,
                         self.node_idx,
                         "JSON integer out of Int8 range.",
+                        .range_overflow,
                     )
                 return rebind_var[T](Int8(v))
             case == UInt:
@@ -1055,6 +1067,7 @@ struct Json[
                         self.nodes_ptr,
                         self.node_idx,
                         "JSON integer out of UInt32 range.",
+                        .range_overflow,
                     )
                 return rebind_var[T](UInt32(v))
             case == UInt16:
@@ -1065,6 +1078,7 @@ struct Json[
                         self.nodes_ptr,
                         self.node_idx,
                         "JSON integer out of UInt16 range.",
+                        .range_overflow,
                     )
                 return rebind_var[T](UInt16(v))
             case == UInt8:
@@ -1075,6 +1089,7 @@ struct Json[
                         self.nodes_ptr,
                         self.node_idx,
                         "JSON integer out of UInt8 range.",
+                        .range_overflow,
                     )
                 return rebind_var[T](UInt8(v))
             case == Float64:
@@ -1258,7 +1273,16 @@ struct Json[
                     comptime E = elts[i]
                     comptime assert conforms_to(E, Movable & Deinitable)
                     comptime EMD = downcast[E, Movable & Deinitable]
-                    var child = it.__next__()
+                    var child: Self
+                    try:
+                        child = it.__next__()
+                    except:
+                        raise _format_leaf_error[Self.mode](
+                            self.doc_ptr,
+                            self.nodes_ptr,
+                            self.node_idx,
+                            "Unexpected end of JSON array for Tuple.",
+                        )
                     try:
                         var v = child.take[EMD]()
                         Pointer(to=tup_ptr[][i]).unsafe_bitcast[
@@ -1441,7 +1465,7 @@ struct Json[
 
     def take[
         *Ts: Movable & Deinitable
-    ](self) raises -> Variant[*Ts] where Ts.length > 1:
+    ](self) raises JsonError -> Variant[*Ts] where Ts.length > 1:
         """Ad-hoc multi-type extraction returning `Variant[*Ts]`."""
         return self._take_variant_typelist[Ts]()
 

@@ -6,6 +6,8 @@ from std.memory import ImmPointer, MutPointer, Pointer
 from std.os import PathLike as StdPathLike, SEEK_END
 from std.sys._libc_errno import get_errno
 
+from .error import JsonError
+
 comptime _PROT_READ: c_int = 0x1
 comptime _MAP_PRIVATE: c_int = 0x2
 
@@ -16,31 +18,40 @@ struct MappedFile(Movable, Sized):
     var address: Int
     var length: Int
 
-    def __init__[PathLike: StdPathLike](out self, path: PathLike) raises:
+    def __init__[
+        PathLike: StdPathLike
+    ](out self, path: PathLike) raises JsonError:
         self.address = 0
         self.length = 0
 
-        var file = open(path, "r")
-        self.length = Int(file.seek(0, SEEK_END))
-        if self.length == 0:
-            return
+        try:
+            var file = open(path, "r")
+            self.length = Int(file.seek(0, SEEK_END))
+            if self.length == 0:
+                return
 
-        var fd = file._get_raw_fd()
-        var null_address: Optional[Pointer[NoneType, MutUntrackedOrigin]] = None
-        var address = external_call["mmap", Int](
-            null_address,
-            c_size_t(self.length),
-            _PROT_READ,
-            _MAP_PRIVATE,
-            fd._value,
-            Int64(0),
-        )
-        if address == -1:
-            raise Error(t"Failed to memory-map file: {get_errno()}")
-        self.address = address
-        # Keep the file handle alive until mmap has consumed its descriptor.
-        if file._get_raw_fd()._value != fd._value:
-            raise Error("File descriptor changed while mapping file.")
+            var fd = file._get_raw_fd()
+            var null_address: Optional[
+                Pointer[NoneType, MutUntrackedOrigin]
+            ] = None
+            var address = external_call["mmap", Int](
+                null_address,
+                c_size_t(self.length),
+                _PROT_READ,
+                _MAP_PRIVATE,
+                fd._value,
+                Int64(0),
+            )
+            if address == -1:
+                raise JsonError.io(t"Failed to memory-map file: {get_errno()}")
+            self.address = address
+            # Keep the file handle alive until mmap has consumed its descriptor.
+            if file._get_raw_fd()._value != fd._value:
+                raise JsonError.io(
+                    "File descriptor changed while mapping file."
+                )
+        except err:
+            raise JsonError.io(String(err))
 
     def __deinit__(deinit self):
         try:
@@ -68,7 +79,7 @@ struct MappedFile(Movable, Sized):
         """Return mapped bytes as a `StringSpan` without validating UTF-8."""
         return StringSpan(unsafe_from_utf8=self.bytes())
 
-    def close(mut self) raises:
+    def close(mut self) raises JsonError:
         """Unmap this file. Safe to call more than once."""
         if self.address == 0:
             return
@@ -82,7 +93,7 @@ struct MappedFile(Movable, Sized):
             c_size_t(self.length),
         )
         if result < 0:
-            raise Error(t"Failed to unmap file: {get_errno()}")
+            raise JsonError.io(t"Failed to unmap file: {get_errno()}")
 
         self.address = 0
         self.length = 0

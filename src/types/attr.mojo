@@ -6,6 +6,8 @@ from std.builtin.variadics import ParameterList, TypeList
 from std.collections.string.string_span import get_static_string
 from std.memory import MutPointer
 
+from ..error import JsonError
+
 
 @fieldwise_init
 struct CaseStyle(EnumLike, Equatable, TrivialRegisterPassable, Writable):
@@ -480,7 +482,7 @@ def _field_alias_at[T: AnyType, idx: Int, target_alias: Int]() -> StaticString:
 
 def _write_field_default[
     T: AnyType, idx: Int, FieldT: Movable & Deinitable
-](dst: MutPointer[FieldT, _]) raises:
+](dst: MutPointer[FieldT, _]) raises JsonError:
     """Initialize `dst` from field `idx`'s `json_attr.default(...)` or `json_attr.default_init`.
     """
     comptime if _field_has_default_value[T, idx]():
@@ -507,51 +509,51 @@ def _write_field_default[
                                 dst.unsafe_write(rebind_var[FieldT](Int64(iv)))
                             case == Int32:
                                 if iv < -2147483648 or iv > 2147483647:
-                                    raise Error(
+                                    raise JsonError.range_overflow(
                                         "Default integer out of Int32 range."
                                     )
                                 dst.unsafe_write(rebind_var[FieldT](Int32(iv)))
                             case == Int16:
                                 if iv < -32768 or iv > 32767:
-                                    raise Error(
+                                    raise JsonError.range_overflow(
                                         "Default integer out of Int16 range."
                                     )
                                 dst.unsafe_write(rebind_var[FieldT](Int16(iv)))
                             case == Int8:
                                 if iv < -128 or iv > 127:
-                                    raise Error(
+                                    raise JsonError.range_overflow(
                                         "Default integer out of Int8 range."
                                     )
                                 dst.unsafe_write(rebind_var[FieldT](Int8(iv)))
                             case == UInt:
                                 if iv < 0:
-                                    raise Error(
+                                    raise JsonError.range_overflow(
                                         "Negative default integer cannot"
                                         " convert to UInt."
                                     )
                                 dst.unsafe_write(rebind_var[FieldT](UInt(iv)))
                             case == UInt64:
                                 if iv < 0:
-                                    raise Error(
+                                    raise JsonError.range_overflow(
                                         "Negative default integer cannot"
                                         " convert to UInt64."
                                     )
                                 dst.unsafe_write(rebind_var[FieldT](UInt64(iv)))
                             case == UInt32:
                                 if iv < 0 or iv > 4294967295:
-                                    raise Error(
+                                    raise JsonError.range_overflow(
                                         "Default integer out of UInt32 range."
                                     )
                                 dst.unsafe_write(rebind_var[FieldT](UInt32(iv)))
                             case == UInt16:
                                 if iv < 0 or iv > 65535:
-                                    raise Error(
+                                    raise JsonError.range_overflow(
                                         "Default integer out of UInt16 range."
                                     )
                                 dst.unsafe_write(rebind_var[FieldT](UInt16(iv)))
                             case == UInt8:
                                 if iv < 0 or iv > 255:
-                                    raise Error(
+                                    raise JsonError.range_overflow(
                                         "Default integer out of UInt8 range."
                                     )
                                 dst.unsafe_write(rebind_var[FieldT](UInt8(iv)))
