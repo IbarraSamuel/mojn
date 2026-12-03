@@ -1,6 +1,6 @@
 [project]
 name = "mojn"
-version = "0.1.0"
+version = "0.2.0"
 description = "Fast, RFC 8259 compliant flat-tape JSON parser, lazy view, and SIMD serializer for Mojo and Python."
 readme = "README.md"
 license = "MIT"
@@ -97,13 +97,13 @@ authors = ["Samuel Ibarra <ing.samuelibarra@gmail.com>"]
 channels = ["https://prefix.dev/max-nightly", "https://prefix.dev/conda-forge"]
 name = "mojn"
 platforms = ["linux-64", "osx-arm64"]
-version = "0.1.0"
+version = "0.2.0"
 preview = ["pixi-build"]
 channel-priority = "disabled"
 
 [tool.pixi.package]
 name = "mojn"
-version = "0.1.0"
+version = "0.2.0"
 description = "Fast, RFC 8259 compliant flat-tape JSON parser, zero-copy view, and reflection serde library for Mojo."
 
 [tool.pixi.package.build]
