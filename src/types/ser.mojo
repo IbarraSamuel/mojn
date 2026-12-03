@@ -1018,7 +1018,7 @@ def to_json_pretty[T: AnyType](ref val: T, indent: Int = 2) -> String:
 
 def try_to_json[T: AnyType](ref val: T) -> Result[String]:
     """Non-raising serialization wrapper returning `Result[String]`."""
-    return .Ok(to_json(val))
+    return .ok(to_json(val))
 
 
 # --- Tape-node JSON writer (powers `Json.write_to` and `JsonDocument.write_to`) ---
@@ -1050,13 +1050,13 @@ def _write_node_as_json_buf[
         ref n = nodes_ptr[unsafe_offset=Int(cur)]
         var opened = False
         match n.kind:
-            case .Null | .Empty:
+            case .null | .empty:
                 jb.put_null()
-            case .Boolean:
-                jb.put_bool(n.has_flag(NodeFlags.BOOL_TRUE))
-            case .Integer:
+            case .boolean:
+                jb.put_bool(n.has_flag(NodeFlags.bool_true))
+            case .integer:
                 comptime if is_eager:
-                    if n.has_flag(NodeFlags.IS_UNSIGNED):
+                    if n.has_flag(NodeFlags.is_unsigned):
                         jb.put_u64(n.unpack_u64())
                     else:
                         jb.put_i64(Int64(n.unpack_u64()))
@@ -1064,7 +1064,7 @@ def _write_node_as_json_buf[
                     jb.put_bytes(
                         doc_ptr.unsafe_offset(Int(n.start)), Int(n.len)
                     )
-            case .Float:
+            case .float:
                 comptime if is_eager:
                     var bits = n.unpack_u64()
                     var fv = Pointer(to=bits).unsafe_bitcast[Float64]()[]
@@ -1073,7 +1073,7 @@ def _write_node_as_json_buf[
                     jb.put_bytes(
                         doc_ptr.unsafe_offset(Int(n.start)), Int(n.len)
                     )
-            case .String:
+            case .string:
                 comptime if is_eager:
                     var raw = Span(
                         unsafe_ptr=doc_ptr.unsafe_offset(Int(n.start)),
@@ -1084,7 +1084,7 @@ def _write_node_as_json_buf[
                     jb.put_quoted_raw(
                         doc_ptr.unsafe_offset(Int(n.start)), Int(n.len), False
                     )
-            case .Array:
+            case .array:
                 jb.put_byte(Byte(ord("[")))
                 var fc = n.first_child
                 if fc == NO_NODE:
@@ -1098,7 +1098,7 @@ def _write_node_as_json_buf[
                     )
                     cur = fc
                     opened = True
-            case .Object:
+            case .object:
                 jb.put_byte(Byte(ord("{")))
                 var fc = n.first_child
                 if fc == NO_NODE:

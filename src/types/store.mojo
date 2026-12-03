@@ -9,8 +9,8 @@ from ..tape.key_index import KeyIndex
 struct _Store(Movable):
     """Shared backing store for `JsonDocument`.
 
-    Lazy modes (`Mode.Strict`, `Mode.Trusted`) use `key_index` and `array_slots`.
-    `Mode.Eager` additionally populates `arena` with decoded UTF-8 strings and keys.
+    Lazy modes (`Mode.strict`, `Mode.trusted`) use `key_index` and `array_slots`.
+    `Mode.eager` additionally populates `arena` with decoded UTF-8 strings and keys.
     """
 
     var key_index: KeyIndex

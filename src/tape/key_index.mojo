@@ -102,14 +102,14 @@ def compute_escaped_key_hash(
         var sbuf = Array[Byte, 256](uninitialized=True)
         var err_msg: StaticString = ""
         var written = _decode_string_to_buf_impl[False](
-            raw_bytes, NodeFlags.HAS_ESCAPE, sbuf.unsafe_ptr(), err_msg
+            raw_bytes, NodeFlags.has_escape, sbuf.unsafe_ptr(), err_msg
         )
         return hash_raw_bytes(sbuf.unsafe_ptr(), written)
     scratch.resize(unsafe_uninit_length=0)
     var dst = scratch.unsafe_ptr_mut(n)
     var err_msg: StaticString = ""
     var written = _decode_string_to_buf_impl[False](
-        raw_bytes, NodeFlags.HAS_ESCAPE, dst, err_msg
+        raw_bytes, NodeFlags.has_escape, dst, err_msg
     )
     scratch.resize(unsafe_uninit_length=written)
     return hash_raw_bytes(scratch.as_bytes().unsafe_ptr(), written)
@@ -128,13 +128,13 @@ def _escaped_key_matches_bytes(
         var sbuf = Array[Byte, 256](uninitialized=True)
         var err_msg: StaticString = ""
         var written = _decode_string_to_buf_impl[True](
-            raw_key, NodeFlags.HAS_ESCAPE, sbuf.unsafe_ptr(), err_msg
+            raw_key, NodeFlags.has_escape, sbuf.unsafe_ptr(), err_msg
         )
         if written < 0 or written != tgt_n:
             return False
         return _bytes_equal(sbuf.unsafe_ptr(), tgt_ptr, tgt_n)
-    var r = decode_string(raw_key, NodeFlags.HAS_ESCAPE)
-    if case .Ok(_) = r:
+    var r = decode_string(raw_key, NodeFlags.has_escape)
+    if case .ok(_) = r:
         var s = r^.unsafe_take_value()
         var sb = s.as_bytes()
         return len(sb) == tgt_n and _bytes_equal(
@@ -174,9 +174,9 @@ def keys_equal_slow(
     var str1 = String()
     if esc1:
         var r1 = decode_string(
-            doc_bytes[Int(s1) : Int(s1 + l1)], NodeFlags.HAS_ESCAPE
+            doc_bytes[Int(s1) : Int(s1 + l1)], NodeFlags.has_escape
         )
-        if case .Ok(_) = r1:
+        if case .ok(_) = r1:
             str1 = r1^.unsafe_take_value()
         else:
             _ = r1^.unsafe_take_error()
@@ -188,9 +188,9 @@ def keys_equal_slow(
     var str2 = String()
     if esc2:
         var r2 = decode_string(
-            doc_bytes[Int(s2) : Int(s2 + l2)], NodeFlags.HAS_ESCAPE
+            doc_bytes[Int(s2) : Int(s2 + l2)], NodeFlags.has_escape
         )
-        if case .Ok(_) = r2:
+        if case .ok(_) = r2:
             str2 = r2^.unsafe_take_value()
         else:
             _ = r2^.unsafe_take_error()
@@ -357,7 +357,7 @@ struct KeyIndex(Movable):
         var curr = n_ptr[unsafe_offset=Int(parent)].first_child
         while curr != NO_NODE:
             ref cnode = n_ptr[unsafe_offset=Int(curr)]
-            var has_esc = (cnode.key_flags & NodeFlags.HAS_ESCAPE) != 0
+            var has_esc = (cnode.key_flags & NodeFlags.has_escape) != 0
             var kh: UInt32
             if not has_esc:
                 kh = hash_raw_bytes(
@@ -398,7 +398,7 @@ struct KeyIndex(Movable):
         self._insert_or_overwrite_slot(
             parent, new_node_idx, seg, nh, nklf, n_ptr, doc_bytes
         )
-        n_ptr[unsafe_offset=Int(parent)].flags |= NodeFlags.INDEXED
+        n_ptr[unsafe_offset=Int(parent)].flags |= NodeFlags.indexed
 
     @inline(.always)
     def index_child(
@@ -414,7 +414,7 @@ struct KeyIndex(Movable):
         """
         var n_ptr = nodes.unsafe_ptr()
         ref pnode = n_ptr[unsafe_offset=Int(parent)]
-        if (pnode.flags & NodeFlags.INDEXED) == 0:
+        if (pnode.flags & NodeFlags.indexed) == 0:
             if Int(pnode.len) < SMALL_OBJECT_LIMIT:
                 return
             self._promote_object(
@@ -457,13 +457,13 @@ struct KeyIndex(Movable):
         var key_n = len(key)
         var key_n_u32 = UInt32(key_n)
 
-        if (pnode.flags & NodeFlags.INDEXED) == 0:
+        if (pnode.flags & NodeFlags.indexed) == 0:
             var first_b: Byte = key_ptr[unsafe_offset=0] if key_n > 0 else 0
             var found = NO_NODE
             var curr = pnode.first_child
             while curr != NO_NODE:
                 ref cnode = nodes_ptr[unsafe_offset=Int(curr)]
-                if (cnode.key_flags & NodeFlags.HAS_ESCAPE) == 0:
+                if (cnode.key_flags & NodeFlags.has_escape) == 0:
                     if cnode.key_len == key_n_u32 and cnode.key_tag == first_b:
                         if _bytes_equal(
                             doc_ptr.unsafe_offset(Int(cnode.key_start)),

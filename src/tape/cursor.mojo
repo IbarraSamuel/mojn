@@ -93,7 +93,7 @@ def _parse_pointer_index(seg: StringSpan) -> Int:
     return acc
 
 
-struct JsonCursor[origin: ImmOrigin, mode: Mode = Mode.Strict](Movable):
+struct JsonCursor[origin: ImmOrigin, mode: Mode = Mode.strict](Movable):
     """On-Demand cursor over a Stage-1 structural index.
 
     Provides zero-tape O(depth) subtree skipping, streaming object/array
@@ -371,7 +371,7 @@ struct JsonCursor[origin: ImmOrigin, mode: Mode = Mode.Strict](Movable):
         if ptr[unsafe_offset=colon_p] != Byte(ord(":")):
             raise Error("Expected ':' after JSON object key.")
         var has_esc = self._has_escape(open_q, close_q)
-        comptime if Self.mode != Mode.Trusted:
+        comptime if Self.mode != Mode.trusted:
             if has_esc:
                 var err_pos = 0
                 if not _validate_string_escapes(
@@ -401,7 +401,7 @@ struct JsonCursor[origin: ImmOrigin, mode: Mode = Mode.Strict](Movable):
         if not has_esc:
             return String(StringSpan(unsafe_from_utf8=self._data[ks : ks + kl]))
         return decode_string(
-            self._data[ks : ks + kl], NodeFlags.HAS_ESCAPE
+            self._data[ks : ks + kl], NodeFlags.has_escape
         ).take()
 
     def find_field(mut self, key: StringSpan) raises -> Bool:
@@ -429,7 +429,7 @@ struct JsonCursor[origin: ImmOrigin, mode: Mode = Mode.Strict](Movable):
                     hit = True
             else:
                 var decoded = decode_string(
-                    self._data[ks : ks + kl], NodeFlags.HAS_ESCAPE
+                    self._data[ks : ks + kl], NodeFlags.has_escape
                 ).take()
                 if decoded.as_bytes() == key_bytes:
                     hit = True
@@ -538,7 +538,7 @@ struct JsonCursor[origin: ImmOrigin, mode: Mode = Mode.Strict](Movable):
         ] != Byte(ord('"')):
             raise Error("Expected JSON string.")
         var has_esc = self._has_escape(open_q, close_q)
-        comptime if Self.mode != Mode.Trusted:
+        comptime if Self.mode != Mode.trusted:
             if has_esc:
                 var err_pos = 0
                 if not _validate_string_escapes(
@@ -551,7 +551,7 @@ struct JsonCursor[origin: ImmOrigin, mode: Mode = Mode.Strict](Movable):
                 StringSpan(unsafe_from_utf8=self._data[open_q + 1 : close_q])
             )
         return decode_string(
-            self._data[open_q + 1 : close_q], NodeFlags.HAS_ESCAPE
+            self._data[open_q + 1 : close_q], NodeFlags.has_escape
         ).take()
 
     @inline(.always)
@@ -570,7 +570,7 @@ struct JsonCursor[origin: ImmOrigin, mode: Mode = Mode.Strict](Movable):
             Int(pos_ptr[unsafe_offset=self._ti]) if self._ti < n_toks else n
         )
         if b == Byte(ord("t")):
-            comptime if Self.mode != Mode.Trusted:
+            comptime if Self.mode != Mode.trusted:
                 if not _match_true(ptr, pos, n) or (
                     pos + 4 != next_p
                     and (
@@ -581,7 +581,7 @@ struct JsonCursor[origin: ImmOrigin, mode: Mode = Mode.Strict](Movable):
                     raise Error("Invalid JSON boolean literal.")
             return True
         if b == Byte(ord("f")):
-            comptime if Self.mode != Mode.Trusted:
+            comptime if Self.mode != Mode.trusted:
                 if not _match_false(ptr, pos, n) or (
                     pos + 5 != next_p
                     and (
@@ -606,7 +606,7 @@ struct JsonCursor[origin: ImmOrigin, mode: Mode = Mode.Strict](Movable):
         if ptr[unsafe_offset=pos] != Byte(ord("n")):
             raise Error("Expected JSON null.")
         self._ti += 1
-        comptime if Self.mode != Mode.Trusted:
+        comptime if Self.mode != Mode.trusted:
             var next_p = (
                 Int(pos_ptr[unsafe_offset=self._ti]) if self._ti < n_toks else n
             )
@@ -632,12 +632,12 @@ struct JsonCursor[origin: ImmOrigin, mode: Mode = Mode.Strict](Movable):
         )
         var is_float = False
         var err_pos = 0
-        var end_pos = scan_number[Self.mode != Mode.Trusted](
+        var end_pos = scan_number[Self.mode != Mode.trusted](
             ptr, pos, n, is_float, err_pos
         )
         if end_pos < 0 or is_float:
             raise Error("Expected JSON integer.")
-        comptime if Self.mode != Mode.Trusted:
+        comptime if Self.mode != Mode.trusted:
             if end_pos != next_p and (
                 end_pos > next_p or not is_ws(ptr[unsafe_offset=end_pos])
             ):
@@ -660,12 +660,12 @@ struct JsonCursor[origin: ImmOrigin, mode: Mode = Mode.Strict](Movable):
         )
         var is_float = False
         var err_pos = 0
-        var end_pos = scan_number[Self.mode != Mode.Trusted](
+        var end_pos = scan_number[Self.mode != Mode.trusted](
             ptr, pos, n, is_float, err_pos
         )
         if end_pos < 0 or is_float:
             raise Error("Expected JSON unsigned integer.")
-        comptime if Self.mode != Mode.Trusted:
+        comptime if Self.mode != Mode.trusted:
             if end_pos != next_p and (
                 end_pos > next_p or not is_ws(ptr[unsafe_offset=end_pos])
             ):
@@ -690,7 +690,7 @@ struct JsonCursor[origin: ImmOrigin, mode: Mode = Mode.Strict](Movable):
         var val, end_pos, ok = parse_float64_at(ptr, pos, n)
         if not ok:
             raise Error("Malformed JSON float.")
-        comptime if Self.mode != Mode.Trusted:
+        comptime if Self.mode != Mode.trusted:
             if end_pos != next_p and (
                 end_pos > next_p or not is_ws(ptr[unsafe_offset=end_pos])
             ):
@@ -729,30 +729,30 @@ struct JsonCursor[origin: ImmOrigin, mode: Mode = Mode.Strict](Movable):
 
 
 def try_open_cursor[
-    mode: Mode = .Strict
+    mode: Mode = .strict
 ](data: ImmSpan[Byte, _]) -> Result[JsonCursor[data.origin, mode]]:
     """Build a Stage-1 structural index and return an On-Demand `JsonCursor`."""
-    comptime strict = mode != Mode.Trusted
+    comptime strict = mode != Mode.trusted
     var s1 = build_stage1_index[
         check_ctrl=strict, track_backslashes=True, validate_utf8=strict
     ](data.unsafe_ptr(), len(data))
     if s1.unclosed_string:
-        return .Err(Error("JSON cursor error: unterminated string."))
+        return .err(Error("JSON cursor error: unterminated string."))
     comptime if strict:
         if s1.has_string_ctrl:
-            return .Err(
+            return .err(
                 Error("JSON cursor error: unescaped control character.")
             )
         if not s1.utf8_valid:
-            return .Err(Error("JSON cursor error: input is not valid UTF-8."))
+            return .err(Error("JSON cursor error: input is not valid UTF-8."))
     if len(s1.positions) == 0:
-        return .Err(Error("JSON cursor error: empty input."))
+        return .err(Error("JSON cursor error: empty input."))
     var positions, backslashes = s1^.into_parts()
-    return .Ok(JsonCursor[data.origin, mode](data, positions^, backslashes^, 0))
+    return .ok(JsonCursor[data.origin, mode](data, positions^, backslashes^, 0))
 
 
 def try_open_cursor[
-    mode: Mode = Mode.Strict
+    mode: Mode = Mode.strict
 ](src: StringSpan) -> Result[JsonCursor[src.origin, mode]]:
     """Build a Stage-1 structural index from a `StringSpan` and return a `JsonCursor`.
     """
@@ -761,7 +761,7 @@ def try_open_cursor[
 
 @inline(.always)
 def open_cursor[
-    mode: Mode = .Strict
+    mode: Mode = .strict
 ](data: ImmSpan[Byte, _]) raises -> JsonCursor[data.origin, mode]:
     """Open an On-Demand Stage-1 `JsonCursor` over UTF-8 JSON bytes."""
     return try_open_cursor[mode](data).take()
@@ -769,14 +769,14 @@ def open_cursor[
 
 @inline(.always)
 def open_cursor[
-    mode: Mode = .Strict
+    mode: Mode = .strict
 ](src: StringSpan) raises -> JsonCursor[src.origin, mode]:
     """Open an On-Demand Stage-1 `JsonCursor` over a JSON `StringSpan`."""
     return try_open_cursor[mode](src.as_bytes()).take()
 
 
 def query_pointer[
-    mode: Mode = .Strict
+    mode: Mode = .strict
 ](data: ImmSpan[Byte, _], pointer: StringSpan) raises -> JsonCursor[
     data.origin, mode
 ]:
@@ -791,26 +791,26 @@ def query_pointer[
 
 
 def query_pointer[
-    mode: Mode = .Strict
+    mode: Mode = .strict
 ](src: StringSpan, pointer: StringSpan) raises -> JsonCursor[src.origin, mode]:
     """Open a `JsonCursor` over `src` and position it directly at `pointer`."""
     return query_pointer[mode](src.as_bytes(), pointer)
 
 
 def try_query_pointer[
-    mode: Mode = .Strict
+    mode: Mode = .strict
 ](data: ImmSpan[Byte, _], pointer: StringSpan) -> Result[
     JsonCursor[data.origin, mode]
 ]:
     """Non-raising `query_pointer` returning `Result[JsonCursor]`."""
     try:
-        return .Ok(query_pointer[mode](data, pointer))
+        return .ok(query_pointer[mode](data, pointer))
     except err:
-        return .Err(err^)
+        return .err(err^)
 
 
 def try_query_pointer[
-    mode: Mode = Mode.Strict
+    mode: Mode = Mode.strict
 ](src: StringSpan, pointer: StringSpan) -> Result[JsonCursor[src.origin, mode]]:
     """Non-raising `query_pointer` over `StringSpan` returning `Result[JsonCursor]`.
     """
@@ -823,7 +823,7 @@ def try_query_pointer[
 struct CursorView[
     data_origin: ImmOrigin,
     idx_origin: ImmOrigin,
-    mode: Mode = .Strict,
+    mode: Mode = .strict,
 ](Copyable):
     """Non-owning On-Demand cursor borrowing Stage-1 index buffers from `CursorParser`.
 
@@ -1085,7 +1085,7 @@ struct CursorView[
         if ptr[unsafe_offset=colon_p] != Byte(ord(":")):
             raise Error("Expected ':' after JSON object key.")
         var has_esc = self._has_escape(open_q, close_q)
-        comptime if Self.mode != Mode.Trusted:
+        comptime if Self.mode != Mode.trusted:
             if has_esc:
                 var err_pos = 0
                 if not _validate_string_escapes(
@@ -1110,7 +1110,7 @@ struct CursorView[
         if not has_esc:
             return String(StringSpan(unsafe_from_utf8=self._data[ks : ks + kl]))
         return decode_string(
-            self._data[ks : ks + kl], NodeFlags.HAS_ESCAPE
+            self._data[ks : ks + kl], NodeFlags.has_escape
         ).take()
 
     def find_field(mut self, key: StringSpan) raises -> Bool:
@@ -1130,7 +1130,7 @@ struct CursorView[
                     hit = True
             else:
                 var decoded = decode_string(
-                    self._data[ks : ks + kl], NodeFlags.HAS_ESCAPE
+                    self._data[ks : ks + kl], NodeFlags.has_escape
                 ).take()
                 if decoded.as_bytes() == key_bytes:
                     hit = True
@@ -1222,7 +1222,7 @@ struct CursorView[
         ] != Byte(ord('"')):
             raise Error("Expected JSON string.")
         var has_esc = self._has_escape(open_q, close_q)
-        comptime if Self.mode != Mode.Trusted:
+        comptime if Self.mode != Mode.trusted:
             if has_esc:
                 var err_pos = 0
                 if not _validate_string_escapes(
@@ -1235,7 +1235,7 @@ struct CursorView[
                 StringSpan(unsafe_from_utf8=self._data[open_q + 1 : close_q])
             )
         return decode_string(
-            self._data[open_q + 1 : close_q], NodeFlags.HAS_ESCAPE
+            self._data[open_q + 1 : close_q], NodeFlags.has_escape
         ).take()
 
     @inline(.always)
@@ -1253,7 +1253,7 @@ struct CursorView[
             Int(pos_ptr[unsafe_offset=self._ti]) if self._ti < n_toks else n
         )
         if b == Byte(ord("t")):
-            comptime if Self.mode != Mode.Trusted:
+            comptime if Self.mode != Mode.trusted:
                 if not _match_true(ptr, pos, n) or (
                     pos + 4 != next_p
                     and (
@@ -1264,7 +1264,7 @@ struct CursorView[
                     raise Error("Invalid JSON boolean literal.")
             return True
         if b == Byte(ord("f")):
-            comptime if Self.mode != Mode.Trusted:
+            comptime if Self.mode != Mode.trusted:
                 if not _match_false(ptr, pos, n) or (
                     pos + 5 != next_p
                     and (
@@ -1288,7 +1288,7 @@ struct CursorView[
         if ptr[unsafe_offset=pos] != Byte(ord("n")):
             raise Error("Expected JSON null.")
         self._ti += 1
-        comptime if Self.mode != Mode.Trusted:
+        comptime if Self.mode != Mode.trusted:
             var next_p = (
                 Int(pos_ptr[unsafe_offset=self._ti]) if self._ti < n_toks else n
             )
@@ -1313,12 +1313,12 @@ struct CursorView[
         )
         var is_float = False
         var err_pos = 0
-        var end_pos = scan_number[Self.mode != Mode.Trusted](
+        var end_pos = scan_number[Self.mode != Mode.trusted](
             ptr, pos, n, is_float, err_pos
         )
         if end_pos < 0 or is_float:
             raise Error("Expected JSON integer.")
-        comptime if Self.mode != Mode.Trusted:
+        comptime if Self.mode != Mode.trusted:
             if end_pos != next_p and (
                 end_pos > next_p or not is_ws(ptr[unsafe_offset=end_pos])
             ):
@@ -1340,12 +1340,12 @@ struct CursorView[
         )
         var is_float = False
         var err_pos = 0
-        var end_pos = scan_number[Self.mode != Mode.Trusted](
+        var end_pos = scan_number[Self.mode != Mode.trusted](
             ptr, pos, n, is_float, err_pos
         )
         if end_pos < 0 or is_float:
             raise Error("Expected JSON unsigned integer.")
-        comptime if Self.mode != Mode.Trusted:
+        comptime if Self.mode != Mode.trusted:
             if end_pos != next_p and (
                 end_pos > next_p or not is_ws(ptr[unsafe_offset=end_pos])
             ):
@@ -1368,7 +1368,7 @@ struct CursorView[
         var val, end_pos, ok = parse_float64_at(ptr, pos, n)
         if not ok:
             raise Error("Malformed JSON float.")
-        comptime if Self.mode != Mode.Trusted:
+        comptime if Self.mode != Mode.trusted:
             if end_pos != next_p and (
                 end_pos > next_p or not is_ws(ptr[unsafe_offset=end_pos])
             ):
@@ -1404,7 +1404,7 @@ struct CursorView[
         return self._data[start_pos:end_s]
 
 
-struct CursorParser[mode: Mode = Mode.Strict](Movable):
+struct CursorParser[mode: Mode = Mode.strict](Movable):
     """Reusable On-Demand Stage-1 parser workspace (zero steady-state heap allocations).
 
     Reuses internal `positions` and `backslashes` buffers across `open(...)` /
@@ -1420,7 +1420,7 @@ struct CursorParser[mode: Mode = Mode.Strict](Movable):
         self._backslashes = List[UInt32]()
 
     def _index[padded: Bool](mut self, data: ImmSpan[Byte, _]) raises:
-        comptime strict = Self.mode != Mode.Trusted
+        comptime strict = Self.mode != Mode.trusted
         var meta = build_stage1_into[
             check_ctrl=strict,
             track_backslashes=True,

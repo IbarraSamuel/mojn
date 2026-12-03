@@ -264,7 +264,7 @@ class JsonView:
 
 
 class JsonDocument(JsonView):
-    """Owning lazy RFC 8259 JSON document backed by Mojo's materialized `Mode.Eager` arena."""
+    """Owning lazy RFC 8259 JSON document backed by Mojo's materialized `Mode.eager` arena."""
 
     __slots__ = ()
 

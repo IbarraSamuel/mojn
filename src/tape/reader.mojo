@@ -126,7 +126,7 @@ def _finalize_array_slots(
     if anode.len == 0:
         return
     if contiguous:
-        anode.flags |= NodeFlags.CONTIGUOUS
+        anode.flags |= NodeFlags.contiguous
         return
     if Int(anode.len) <= _ARRAY_SLOT_THRESHOLD:
         return
@@ -136,7 +136,7 @@ def _finalize_array_slots(
         array_slots.append(curr)
         curr = n_ptr[unsafe_offset=Int(curr)].next_sibling
     anode.start = slot_start
-    anode.flags |= NodeFlags.SLOTTED
+    anode.flags |= NodeFlags.slotted
 
 
 @inline(.always)
@@ -204,14 +204,14 @@ def _parse_eager_number(
             if not ok:
                 err_pos = end_pos
                 return -1
-            out_kind = NodeKind.Float
+            out_kind = NodeKind.float
             out_flags = 0
             out_bits = bitcast[.uint64, 1](fv)
             return end_pos
 
     # Pure integer fast path (<= 18 digits): guaranteed to fit in Int64.
     if not overflow_i64:
-        out_kind = NodeKind.Integer
+        out_kind = NodeKind.integer
         out_flags = 0
         out_bits = (UInt64(0) - acc) if neg else acc
         return p
@@ -220,21 +220,21 @@ def _parse_eager_number(
     var raw = Span(unsafe_ptr=ptr.unsafe_offset(start), length=p - start)
     var ri = decode_int64(raw)
     if ri.is_ok():
-        out_kind = NodeKind.Integer
+        out_kind = NodeKind.integer
         out_flags = 0
         out_bits = UInt64(ri.unsafe_take_value())
         return p
     var ru = decode_uint64(raw)
     if ru.is_ok():
-        out_kind = NodeKind.Integer
-        out_flags = NodeFlags.IS_UNSIGNED
+        out_kind = NodeKind.integer
+        out_flags = NodeFlags.is_unsigned
         out_bits = ru.unsafe_take_value()
         return p
     var fv, end_pos, ok = parse_float64_at(ptr, start, n)
     if not ok:
         err_pos = end_pos
         return -1
-    out_kind = NodeKind.Float
+    out_kind = NodeKind.float
     out_flags = 0
     out_bits = bitcast[.uint64, 1](fv)
     return p
@@ -309,7 +309,7 @@ def _stage_eager_bytes(
     else:
         var raw = Span(unsafe_ptr=src_ptr.unsafe_offset(start), length=length)
         written = decode_string_to_buf_unchecked(
-            raw, NodeFlags.HAS_ESCAPE, arena_ptr.unsafe_offset(arena_pos)
+            raw, NodeFlags.has_escape, arena_ptr.unsafe_offset(arena_pos)
         )
     arena_pos += written
     var first_b = arena_ptr[unsafe_offset=dst_start] if written > 0 else Byte(0)
@@ -413,20 +413,20 @@ def _parse_tape_indexed[
         padded=padded,
     ](ptr, n, positions, backslashes)
     if meta.unclosed_string:
-        return .Err(_make_parse_error(data, n, "Unterminated JSON string."))
+        return .err(_make_parse_error(data, n, "Unterminated JSON string."))
     comptime if strict:
         if meta.has_string_ctrl:
-            return .Err(
+            return .err(
                 _make_parse_error(
                     data, 0, "Unescaped control character in JSON string."
                 )
             )
         if not meta.utf8_valid:
-            return .Err(Error("JSON parse error: input is not valid UTF-8."))
+            return .err(Error("JSON parse error: input is not valid UTF-8."))
 
     var n_toks = len(positions)
     if n_toks == 0:
-        return .Err(_make_parse_error(data, 0, "Empty JSON input."))
+        return .err(_make_parse_error(data, 0, "Empty JSON input."))
 
     var pos_ptr = positions.unsafe_ptr()
     var bs_len = len(backslashes)
@@ -460,7 +460,7 @@ def _parse_tape_indexed[
         var k_start = pending_key.start if has_pending_key else UInt32(0)
         var k_len = pending_key.len if has_pending_key else UInt32(0)
         var k_tag = pending_key.first_byte if has_pending_key else UInt8(0)
-        var k_flags = NodeFlags.HAS_ESCAPE if (
+        var k_flags = NodeFlags.has_escape if (
             has_pending_key and pending_key.has_escape
         ) else UInt8(0)
 
@@ -468,14 +468,14 @@ def _parse_tape_indexed[
 
         if b == Byte(ord("{")):
             if len(stack) >= MAX_JSON_DEPTH:
-                return .Err(
+                return .err(
                     _make_parse_error(
                         data, pos, "Maximum nesting depth exceeded."
                     )
                 )
             nodes.append(
                 Node(
-                    kind=NodeKind.Object,
+                    kind=NodeKind.object,
                     flags=0,
                     key_flags=k_flags,
                     key_tag=k_tag,
@@ -513,7 +513,7 @@ def _parse_tape_indexed[
             has_pending_key = False
             ti += 1
             if ti >= n_toks:
-                return .Err(
+                return .err(
                     _make_parse_error(
                         data, n, "Unexpected end of input; unclosed object."
                     )
@@ -524,13 +524,13 @@ def _parse_tape_indexed[
             else:
                 stack.append(_Frame(node_idx, True, False))
                 if ptr[unsafe_offset=next_pos] != Byte(ord('"')):
-                    return .Err(
+                    return .err(
                         _make_parse_error(
                             data, next_pos, "Expected object key string or '}'."
                         )
                     )
                 if ti + 1 >= n_toks:
-                    return .Err(
+                    return .err(
                         _make_parse_error(
                             data,
                             next_pos,
@@ -539,7 +539,7 @@ def _parse_tape_indexed[
                     )
                 var close_q = Int(pos_ptr[unsafe_offset=ti + 1])
                 if ptr[unsafe_offset=close_q] != Byte(ord('"')):
-                    return .Err(
+                    return .err(
                         _make_parse_error(
                             data,
                             close_q,
@@ -561,7 +561,7 @@ def _parse_tape_indexed[
                         if not _validate_string_escapes(
                             ptr, ks, close_q, err_pos
                         ):
-                            return .Err(
+                            return .err(
                                 _make_parse_error(
                                     data,
                                     err_pos,
@@ -586,14 +586,14 @@ def _parse_tape_indexed[
                     var ep = (
                         Int(pos_ptr[unsafe_offset=ti]) if ti < n_toks else n
                     )
-                    return .Err(
+                    return .err(
                         _make_parse_error(
                             data, ep, "Expected ':' after object key."
                         )
                     )
                 ti += 1
                 if ti >= n_toks:
-                    return .Err(
+                    return .err(
                         _make_parse_error(
                             data, n, "Unexpected end of input after ':'."
                         )
@@ -602,14 +602,14 @@ def _parse_tape_indexed[
 
         elif b == Byte(ord("[")):
             if len(stack) >= MAX_JSON_DEPTH:
-                return .Err(
+                return .err(
                     _make_parse_error(
                         data, pos, "Maximum nesting depth exceeded."
                     )
                 )
             nodes.append(
                 Node(
-                    kind=NodeKind.Array,
+                    kind=NodeKind.array,
                     flags=0,
                     key_flags=k_flags,
                     key_tag=k_tag,
@@ -647,7 +647,7 @@ def _parse_tape_indexed[
             has_pending_key = False
             ti += 1
             if ti >= n_toks:
-                return .Err(
+                return .err(
                     _make_parse_error(
                         data, n, "Unexpected end of input inside array."
                     )
@@ -662,14 +662,14 @@ def _parse_tape_indexed[
 
         elif b == Byte(ord('"')):
             if ti + 1 >= n_toks:
-                return .Err(
+                return .err(
                     _make_parse_error(
                         data, pos, "Unterminated or invalid JSON string."
                     )
                 )
             var close_q = Int(pos_ptr[unsafe_offset=ti + 1])
             if ptr[unsafe_offset=close_q] != Byte(ord('"')):
-                return .Err(
+                return .err(
                     _make_parse_error(
                         data, close_q, "Unterminated or invalid JSON string."
                     )
@@ -685,7 +685,7 @@ def _parse_tape_indexed[
                     if not _validate_string_escapes(
                         ptr, s_start, close_q, err_pos
                     ):
-                        return .Err(
+                        return .err(
                             _make_parse_error(
                                 data, err_pos, "Invalid escape in JSON string."
                             )
@@ -696,7 +696,7 @@ def _parse_tape_indexed[
                 )
                 nodes.append(
                     Node(
-                        kind=NodeKind.String,
+                        kind=NodeKind.string,
                         flags=0,
                         key_flags=k_flags,
                         key_tag=k_tag,
@@ -709,8 +709,8 @@ def _parse_tape_indexed[
             else:
                 nodes.append(
                     Node(
-                        kind=NodeKind.String,
-                        flags=NodeFlags.HAS_ESCAPE if has_esc else 0,
+                        kind=NodeKind.string,
+                        flags=NodeFlags.has_escape if has_esc else 0,
                         key_flags=k_flags,
                         key_tag=k_tag,
                         start=UInt32(s_start),
@@ -761,22 +761,22 @@ def _parse_tape_indexed[
                         or not is_ws(ptr[unsafe_offset=end_pos])
                     )
                 ):
-                    return .Err(
+                    return .err(
                         _make_parse_error(
                             data, pos, "Invalid literal; expected 'true'."
                         )
                     )
             else:
                 if pos + 4 > n:
-                    return .Err(
+                    return .err(
                         _make_parse_error(
                             data, pos, "Truncated 'true' literal."
                         )
                     )
             nodes.append(
                 Node(
-                    kind=NodeKind.Boolean,
-                    flags=NodeFlags.BOOL_TRUE,
+                    kind=NodeKind.boolean,
+                    flags=NodeFlags.bool_true,
                     key_flags=k_flags,
                     key_tag=k_tag,
                     start=UInt32(pos),
@@ -826,21 +826,21 @@ def _parse_tape_indexed[
                         or not is_ws(ptr[unsafe_offset=end_pos])
                     )
                 ):
-                    return .Err(
+                    return .err(
                         _make_parse_error(
                             data, pos, "Invalid literal; expected 'false'."
                         )
                     )
             else:
                 if pos + 5 > n:
-                    return .Err(
+                    return .err(
                         _make_parse_error(
                             data, pos, "Truncated 'false' literal."
                         )
                     )
             nodes.append(
                 Node(
-                    kind=NodeKind.Boolean,
+                    kind=NodeKind.boolean,
                     flags=0,
                     key_flags=k_flags,
                     key_tag=k_tag,
@@ -891,21 +891,21 @@ def _parse_tape_indexed[
                         or not is_ws(ptr[unsafe_offset=end_pos])
                     )
                 ):
-                    return .Err(
+                    return .err(
                         _make_parse_error(
                             data, pos, "Invalid literal; expected 'null'."
                         )
                     )
             else:
                 if pos + 4 > n:
-                    return .Err(
+                    return .err(
                         _make_parse_error(
                             data, pos, "Truncated 'null' literal."
                         )
                     )
             nodes.append(
                 Node(
-                    kind=NodeKind.Null,
+                    kind=NodeKind.null,
                     flags=0,
                     key_flags=k_flags,
                     key_tag=k_tag,
@@ -946,7 +946,7 @@ def _parse_tape_indexed[
             ti += 1
             var next_p = Int(pos_ptr[unsafe_offset=ti]) if ti < n_toks else n
             comptime if eager:
-                var num_kind = NodeKind.Integer
+                var num_kind = NodeKind.integer
                 var num_flags: UInt8 = 0
                 var num_bits: UInt64 = 0
                 var err_pos = 0
@@ -960,7 +960,7 @@ def _parse_tape_indexed[
                         or not is_ws(ptr[unsafe_offset=end_pos])
                     )
                 ):
-                    return .Err(
+                    return .err(
                         _make_parse_error(
                             data,
                             err_pos if end_pos < 0 else end_pos,
@@ -1002,7 +1002,7 @@ def _parse_tape_indexed[
                     ptr, pos, n, is_float, err_pos
                 )
                 if end_pos < 0:
-                    return .Err(
+                    return .err(
                         _make_parse_error(
                             data, err_pos, "Malformed JSON number."
                         )
@@ -1012,14 +1012,14 @@ def _parse_tape_indexed[
                         end_pos > next_p
                         or not is_ws(ptr[unsafe_offset=end_pos])
                     ):
-                        return .Err(
+                        return .err(
                             _make_parse_error(
                                 data, end_pos, "Malformed JSON number."
                             )
                         )
                 nodes.append(
                     Node(
-                        kind=NodeKind.Float if is_float else NodeKind.Integer,
+                        kind=NodeKind.float if is_float else NodeKind.integer,
                         flags=0,
                         key_flags=k_flags,
                         key_tag=k_tag,
@@ -1044,7 +1044,7 @@ def _parse_tape_indexed[
                 has_pending_key = False
 
         else:
-            return .Err(
+            return .err(
                 _make_parse_error(
                     data, pos, "Unexpected character in JSON value."
                 )
@@ -1056,7 +1056,7 @@ def _parse_tape_indexed[
         # Value complete: close finished containers or advance to next sibling.
         while len(stack) > 0:
             if ti >= n_toks:
-                return .Err(
+                return .err(
                     _make_parse_error(
                         data,
                         n,
@@ -1070,14 +1070,14 @@ def _parse_tape_indexed[
                 if sep == Byte(ord(",")):
                     ti += 1
                     if ti >= n_toks:
-                        return .Err(
+                        return .err(
                             _make_parse_error(
                                 data, n, "Expected object key string after ','."
                             )
                         )
                     var key_pos = Int(pos_ptr[unsafe_offset=ti])
                     if ptr[unsafe_offset=key_pos] != Byte(ord('"')):
-                        return .Err(
+                        return .err(
                             _make_parse_error(
                                 data,
                                 key_pos,
@@ -1085,7 +1085,7 @@ def _parse_tape_indexed[
                             )
                         )
                     if ti + 1 >= n_toks:
-                        return .Err(
+                        return .err(
                             _make_parse_error(
                                 data,
                                 key_pos,
@@ -1094,7 +1094,7 @@ def _parse_tape_indexed[
                         )
                     var close_q = Int(pos_ptr[unsafe_offset=ti + 1])
                     if ptr[unsafe_offset=close_q] != Byte(ord('"')):
-                        return .Err(
+                        return .err(
                             _make_parse_error(
                                 data,
                                 close_q,
@@ -1116,7 +1116,7 @@ def _parse_tape_indexed[
                             if not _validate_string_escapes(
                                 ptr, ks, close_q, err_pos
                             ):
-                                return .Err(
+                                return .err(
                                     _make_parse_error(
                                         data,
                                         err_pos,
@@ -1143,14 +1143,14 @@ def _parse_tape_indexed[
                         var ep = (
                             Int(pos_ptr[unsafe_offset=ti]) if ti < n_toks else n
                         )
-                        return .Err(
+                        return .err(
                             _make_parse_error(
                                 data, ep, "Expected ':' after object key."
                             )
                         )
                     ti += 1
                     if ti >= n_toks:
-                        return .Err(
+                        return .err(
                             _make_parse_error(
                                 data, n, "Unexpected end of input after ':'."
                             )
@@ -1160,7 +1160,7 @@ def _parse_tape_indexed[
                     _ = stack.pop()
                     ti += 1
                 else:
-                    return .Err(
+                    return .err(
                         _make_parse_error(
                             data, sep_pos, "Expected ',' or '}' in JSON object."
                         )
@@ -1169,7 +1169,7 @@ def _parse_tape_indexed[
                 if sep == Byte(ord(",")):
                     ti += 1
                     if ti >= n_toks:
-                        return .Err(
+                        return .err(
                             _make_parse_error(
                                 data,
                                 n,
@@ -1184,7 +1184,7 @@ def _parse_tape_indexed[
                     )
                     ti += 1
                 else:
-                    return .Err(
+                    return .err(
                         _make_parse_error(
                             data, sep_pos, "Expected ',' or ']' in JSON array."
                         )
@@ -1195,7 +1195,7 @@ def _parse_tape_indexed[
 
     comptime if strict:
         if ti != n_toks:
-            return .Err(
+            return .err(
                 _make_parse_error(
                     data,
                     Int(pos_ptr[unsafe_offset=ti]),
@@ -1206,7 +1206,7 @@ def _parse_tape_indexed[
     comptime if eager:
         arena.resize(unsafe_uninit_length=arena_pos)
 
-    return .Ok(_ParsedTape(nodes^, key_index^, arena^, array_slots^, 0))
+    return .ok(_ParsedTape(nodes^, key_index^, arena^, array_slots^, 0))
 
 
 def parse_tape_with_workspace[
@@ -1250,13 +1250,13 @@ def parse_tape[
 
     comptime if strict:
         if not is_valid_utf8_fast(data):
-            return .Err(Error("JSON parse error: input is not valid UTF-8."))
+            return .err(Error("JSON parse error: input is not valid UTF-8."))
 
     var n = len(data)
     var ptr = data.unsafe_ptr()
     var pos = skip_ws(ptr, 0, n)
     if pos >= n:
-        return .Err(_make_parse_error(data, pos, "Empty JSON input."))
+        return .err(_make_parse_error(data, pos, "Empty JSON input."))
 
     var est_nodes = max(16, n // 12)
     var nodes = List[Node](capacity=est_nodes)
@@ -1281,7 +1281,7 @@ def parse_tape[
         var k_start = pending_key.start if has_pending_key else UInt32(0)
         var k_len = pending_key.len if has_pending_key else UInt32(0)
         var k_tag = pending_key.first_byte if has_pending_key else UInt8(0)
-        var k_flags = NodeFlags.HAS_ESCAPE if (
+        var k_flags = NodeFlags.has_escape if (
             has_pending_key and pending_key.has_escape
         ) else UInt8(0)
 
@@ -1289,14 +1289,14 @@ def parse_tape[
 
         if b == Byte(ord("{")):
             if len(stack) >= MAX_JSON_DEPTH:
-                return .Err(
+                return .err(
                     _make_parse_error(
                         data, pos, "Maximum nesting depth exceeded."
                     )
                 )
             nodes.append(
                 Node(
-                    kind=NodeKind.Object,
+                    kind=NodeKind.object,
                     flags=0,
                     key_flags=k_flags,
                     key_tag=k_tag,
@@ -1338,7 +1338,7 @@ def parse_tape[
             else:
                 stack.append(_Frame(node_idx, True, False))
                 if pos >= n or ptr[unsafe_offset=pos] != Byte(ord('"')):
-                    return .Err(
+                    return .err(
                         _make_parse_error(
                             data, pos, "Expected object key string or '}'."
                         )
@@ -1349,7 +1349,7 @@ def parse_tape[
                     ptr, pos + 1, n, has_esc, err_pos
                 )
                 if close_q < 0:
-                    return .Err(
+                    return .err(
                         _make_parse_error(
                             data,
                             err_pos,
@@ -1371,14 +1371,14 @@ def parse_tape[
                 has_pending_key = True
                 pos = skip_ws(ptr, close_q + 1, n)
                 if pos >= n or ptr[unsafe_offset=pos] != Byte(ord(":")):
-                    return .Err(
+                    return .err(
                         _make_parse_error(
                             data, pos, "Expected ':' after object key."
                         )
                     )
                 pos = skip_ws(ptr, pos + 1, n)
                 if pos >= n:
-                    return .Err(
+                    return .err(
                         _make_parse_error(
                             data, pos, "Unexpected end of input after ':'."
                         )
@@ -1387,14 +1387,14 @@ def parse_tape[
 
         elif b == Byte(ord("[")):
             if len(stack) >= MAX_JSON_DEPTH:
-                return .Err(
+                return .err(
                     _make_parse_error(
                         data, pos, "Maximum nesting depth exceeded."
                     )
                 )
             nodes.append(
                 Node(
-                    kind=NodeKind.Array,
+                    kind=NodeKind.array,
                     flags=0,
                     key_flags=k_flags,
                     key_tag=k_tag,
@@ -1435,7 +1435,7 @@ def parse_tape[
                 pos += 1
             else:
                 if pos >= n:
-                    return .Err(
+                    return .err(
                         _make_parse_error(
                             data, pos, "Unexpected end of input inside array."
                         )
@@ -1448,7 +1448,7 @@ def parse_tape[
             var err_pos = 0
             var close_q = scan_string[strict](ptr, pos + 1, n, has_esc, err_pos)
             if close_q < 0:
-                return .Err(
+                return .err(
                     _make_parse_error(
                         data, err_pos, "Unterminated or invalid JSON string."
                     )
@@ -1461,7 +1461,7 @@ def parse_tape[
                 )
                 nodes.append(
                     Node(
-                        kind=NodeKind.String,
+                        kind=NodeKind.string,
                         flags=0,
                         key_flags=k_flags,
                         key_tag=k_tag,
@@ -1474,8 +1474,8 @@ def parse_tape[
             else:
                 nodes.append(
                     Node(
-                        kind=NodeKind.String,
-                        flags=NodeFlags.HAS_ESCAPE if has_esc else 0,
+                        kind=NodeKind.string,
+                        flags=NodeFlags.has_escape if has_esc else 0,
                         key_flags=k_flags,
                         key_tag=k_tag,
                         start=UInt32(s_start),
@@ -1515,22 +1515,22 @@ def parse_tape[
         elif b == Byte(ord("t")):
             comptime if strict:
                 if not _match_true(ptr, pos, n):
-                    return .Err(
+                    return .err(
                         _make_parse_error(
                             data, pos, "Invalid literal; expected 'true'."
                         )
                     )
             else:
                 if pos + 4 > n:
-                    return .Err(
+                    return .err(
                         _make_parse_error(
                             data, pos, "Truncated 'true' literal."
                         )
                     )
             nodes.append(
                 Node(
-                    kind=NodeKind.Boolean,
-                    flags=NodeFlags.BOOL_TRUE,
+                    kind=NodeKind.boolean,
+                    flags=NodeFlags.bool_true,
                     key_flags=k_flags,
                     key_tag=k_tag,
                     start=UInt32(pos),
@@ -1570,21 +1570,21 @@ def parse_tape[
         elif b == Byte(ord("f")):
             comptime if strict:
                 if not _match_false(ptr, pos, n):
-                    return .Err(
+                    return .err(
                         _make_parse_error(
                             data, pos, "Invalid literal; expected 'false'."
                         )
                     )
             else:
                 if pos + 5 > n:
-                    return .Err(
+                    return .err(
                         _make_parse_error(
                             data, pos, "Truncated 'false' literal."
                         )
                     )
             nodes.append(
                 Node(
-                    kind=NodeKind.Boolean,
+                    kind=NodeKind.boolean,
                     flags=0,
                     key_flags=k_flags,
                     key_tag=k_tag,
@@ -1625,21 +1625,21 @@ def parse_tape[
         elif b == Byte(ord("n")):
             comptime if strict:
                 if not _match_null(ptr, pos, n):
-                    return .Err(
+                    return .err(
                         _make_parse_error(
                             data, pos, "Invalid literal; expected 'null'."
                         )
                     )
             else:
                 if pos + 4 > n:
-                    return .Err(
+                    return .err(
                         _make_parse_error(
                             data, pos, "Truncated 'null' literal."
                         )
                     )
             nodes.append(
                 Node(
-                    kind=NodeKind.Null,
+                    kind=NodeKind.null,
                     flags=0,
                     key_flags=k_flags,
                     key_tag=k_tag,
@@ -1679,7 +1679,7 @@ def parse_tape[
 
         elif b == Byte(ord("-")) or (b - Byte(ord("0"))) <= 9:
             comptime if eager:
-                var num_kind = NodeKind.Integer
+                var num_kind = NodeKind.integer
                 var num_flags: UInt8 = 0
                 var num_bits: UInt64 = 0
                 var err_pos = 0
@@ -1687,7 +1687,7 @@ def parse_tape[
                     ptr, pos, n, num_kind, num_flags, num_bits, err_pos
                 )
                 if end_pos < 0:
-                    return .Err(
+                    return .err(
                         _make_parse_error(
                             data, err_pos, "Malformed JSON number."
                         )
@@ -1727,14 +1727,14 @@ def parse_tape[
                     ptr, pos, n, is_float, err_pos
                 )
                 if end_pos < 0:
-                    return .Err(
+                    return .err(
                         _make_parse_error(
                             data, err_pos, "Malformed JSON number."
                         )
                     )
                 nodes.append(
                     Node(
-                        kind=NodeKind.Float if is_float else NodeKind.Integer,
+                        kind=NodeKind.float if is_float else NodeKind.integer,
                         flags=0,
                         key_flags=k_flags,
                         key_tag=k_tag,
@@ -1760,7 +1760,7 @@ def parse_tape[
                 pos = end_pos
 
         else:
-            return .Err(
+            return .err(
                 _make_parse_error(
                     data, pos, "Unexpected character in JSON value."
                 )
@@ -1773,7 +1773,7 @@ def parse_tape[
         while len(stack) > 0:
             pos = skip_ws(ptr, pos, n)
             if pos >= n:
-                return .Err(
+                return .err(
                     _make_parse_error(
                         data,
                         pos,
@@ -1786,7 +1786,7 @@ def parse_tape[
                 if sep == Byte(ord(",")):
                     pos = skip_ws(ptr, pos + 1, n)
                     if pos >= n or ptr[unsafe_offset=pos] != Byte(ord('"')):
-                        return .Err(
+                        return .err(
                             _make_parse_error(
                                 data,
                                 pos,
@@ -1799,7 +1799,7 @@ def parse_tape[
                         ptr, pos + 1, n, has_esc, err_pos
                     )
                     if close_q < 0:
-                        return .Err(
+                        return .err(
                             _make_parse_error(
                                 data,
                                 err_pos,
@@ -1823,14 +1823,14 @@ def parse_tape[
                     has_pending_key = True
                     pos = skip_ws(ptr, close_q + 1, n)
                     if pos >= n or ptr[unsafe_offset=pos] != Byte(ord(":")):
-                        return .Err(
+                        return .err(
                             _make_parse_error(
                                 data, pos, "Expected ':' after object key."
                             )
                         )
                     pos = skip_ws(ptr, pos + 1, n)
                     if pos >= n:
-                        return .Err(
+                        return .err(
                             _make_parse_error(
                                 data, pos, "Unexpected end of input after ':'."
                             )
@@ -1840,7 +1840,7 @@ def parse_tape[
                     _ = stack.pop()
                     pos += 1
                 else:
-                    return .Err(
+                    return .err(
                         _make_parse_error(
                             data, pos, "Expected ',' or '}' in JSON object."
                         )
@@ -1849,7 +1849,7 @@ def parse_tape[
                 if sep == Byte(ord(",")):
                     pos = skip_ws(ptr, pos + 1, n)
                     if pos >= n:
-                        return .Err(
+                        return .err(
                             _make_parse_error(
                                 data,
                                 pos,
@@ -1864,7 +1864,7 @@ def parse_tape[
                     )
                     pos += 1
                 else:
-                    return .Err(
+                    return .err(
                         _make_parse_error(
                             data, pos, "Expected ',' or ']' in JSON array."
                         )
@@ -1876,7 +1876,7 @@ def parse_tape[
     comptime if strict:
         pos = skip_ws(ptr, pos, n)
         if pos != n:
-            return .Err(
+            return .err(
                 _make_parse_error(
                     data, pos, "Unexpected trailing content in JSON."
                 )
@@ -1885,4 +1885,4 @@ def parse_tape[
     comptime if eager:
         arena.resize(unsafe_uninit_length=arena_pos)
 
-    return .Ok(_ParsedTape(nodes^, key_index^, arena^, array_slots^, 0))
+    return .ok(_ParsedTape(nodes^, key_index^, arena^, array_slots^, 0))

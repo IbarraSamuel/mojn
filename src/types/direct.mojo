@@ -824,14 +824,14 @@ def _key_matches_escaped_slow(
         var buf = Array[Byte, 256](uninitialized=True)
         var err_msg: StaticString = ""
         var written = _decode_string_to_buf_impl[True](
-            raw, NodeFlags.HAS_ESCAPE, buf.unsafe_ptr(), err_msg
+            raw, NodeFlags.has_escape, buf.unsafe_ptr(), err_msg
         )
         if written < 0:
             raise Error(err_msg)
         return written == len(tb) and _bytes_equal(
             buf.unsafe_ptr(), tb.unsafe_ptr(), len(tb)
         )
-    var s = decode_string(raw, NodeFlags.HAS_ESCAPE).take()
+    var s = decode_string(raw, NodeFlags.has_escape).take()
     var sb = s.as_bytes()
     return len(sb) == len(tb) and _bytes_equal(
         sb.unsafe_ptr(), tb.unsafe_ptr(), len(tb)
@@ -997,7 +997,7 @@ def _direct_parse_struct[
         var tape = parse_tape[True](obj_slice).take()
         var nodes, key_index, _, array_slots, root_idx = tape^.into_parts()
         var store = _Store(key_index^, array_slots^)
-        var doc = JsonDocument[Mode.Strict, reader.origin](
+        var doc = JsonDocument[Mode.strict, reader.origin](
             obj_slice,
             nodes^,
             store^,
@@ -1245,7 +1245,7 @@ def _direct_parse_struct[
                         if not matched:
                             comptime if deny_unknown and not has_flat_dict:
                                 var kstr = decode_string(
-                                    k_raw, NodeFlags.HAS_ESCAPE
+                                    k_raw, NodeFlags.has_escape
                                 ).take() if k_esc else String(
                                     StringSpan(unsafe_from_utf8=k_raw)
                                 )
@@ -1653,7 +1653,7 @@ def _direct_parse[
         var tape = parse_tape[True](slice).take()
         var nodes, key_index, _, array_slots, root_idx = tape^.into_parts()
         var store = _Store(key_index^, array_slots^)
-        var doc = JsonDocument[Mode.Strict, reader.origin](
+        var doc = JsonDocument[Mode.strict, reader.origin](
             slice,
             nodes^,
             store^,
@@ -1695,14 +1695,14 @@ def from_json[
 def try_from_json[T: Movable & Deinitable](raw: ImmSpan[Byte, _]) -> Result[T]:
     """Non-raising `from_json[T]` returning `Result[T]`."""
     try:
-        return .Ok(from_json[T](raw))
+        return .ok(from_json[T](raw))
     except err:
-        return .Err(err^)
+        return .err(err^)
 
 
 def try_from_json[T: Movable & Deinitable](raw: StringSpan) -> Result[T]:
     """Non-raising `from_json[T]` returning `Result[T]`."""
     try:
-        return .Ok(from_json[T](raw))
+        return .ok(from_json[T](raw))
     except err:
-        return .Err(err^)
+        return .err(err^)

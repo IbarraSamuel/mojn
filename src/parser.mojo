@@ -24,26 +24,26 @@ from .types.view import (
 
 
 def try_parse_json[
-    mode: Mode = .Strict,
+    mode: Mode = .strict,
     *,
     index_keys: Bool = True,
 ](data: ImmSpan[Byte, _]) -> Result[JsonDocument[mode, data.origin]] where (
-    mode != Mode.Eager
+    mode != Mode.eager
 ):
     """Parse JSON bytes into a lazy `JsonDocument` borrowing `data`, returning `Result`.
 
     Pass `index_keys=False` to skip parse-time `KeyIndex` hashing for maximum
     parse throughput when wide-object random lookups are not needed.
     """
-    comptime strict = mode != Mode.Trusted
+    comptime strict = mode != Mode.trusted
     var tape_res = parse_tape[strict, False, index_keys](data)
     if tape_res.is_err():
-        return .Err(tape_res^.unsafe_take_error())
+        return .err(tape_res^.unsafe_take_error())
     var nodes, key_index, _, array_slots, root_idx = (
         tape_res^.unsafe_take_value().into_parts()
     )
     var store = _Store(key_index^, array_slots^)
-    return .Ok(JsonDocument[mode, data.origin](data, nodes^, store^, root_idx))
+    return .ok(JsonDocument[mode, data.origin](data, nodes^, store^, root_idx))
 
 
 def try_parse_json[
@@ -51,30 +51,30 @@ def try_parse_json[
     *,
     index_keys: Bool = True,
 ](data: ImmSpan[Byte, _]) -> Result[
-    JsonDocument[Mode.Eager, ImmUntrackedOrigin]
-] where (mode == Mode.Eager):
-    """Parse JSON bytes strictly and materialize an owned `Mode.Eager` document in one pass.
+    JsonDocument[Mode.eager, ImmUntrackedOrigin]
+] where (mode == Mode.eager):
+    """Parse JSON bytes strictly and materialize an owned `Mode.eager` document in one pass.
     """
     var tape_res = parse_tape[True, True, index_keys](data)
     if tape_res.is_err():
-        return .Err(tape_res^.unsafe_take_error())
+        return .err(tape_res^.unsafe_take_error())
     var nodes, key_index, arena, array_slots, root_idx = (
         tape_res^.unsafe_take_value().into_parts()
     )
     var store = _Store(key_index^, arena^, array_slots^)
-    return .Ok(
-        JsonDocument[Mode.Eager, ImmUntrackedOrigin](
+    return .ok(
+        JsonDocument[Mode.eager, ImmUntrackedOrigin](
             ImmSpan[Byte, ImmUntrackedOrigin](), nodes^, store^, root_idx
         )
     )
 
 
 def try_parse_json[
-    mode: Mode = .Strict,
+    mode: Mode = .strict,
     *,
     index_keys: Bool = True,
 ](src: StringSpan) -> Result[JsonDocument[mode, src.origin]] where (
-    mode != Mode.Eager
+    mode != Mode.eager
 ):
     """Parse a JSON `StringSpan` into a lazy `JsonDocument` borrowing `src`."""
     return try_parse_json[mode, index_keys=index_keys](src.as_bytes())
@@ -85,20 +85,20 @@ def try_parse_json[
     *,
     index_keys: Bool = True,
 ](src: StringSpan) -> Result[
-    JsonDocument[Mode.Eager, ImmUntrackedOrigin]
-] where (mode == Mode.Eager):
-    """Parse a JSON `StringSpan` strictly into an owned `Mode.Eager` document (works at `comptime`).
+    JsonDocument[Mode.eager, ImmUntrackedOrigin]
+] where (mode == Mode.eager):
+    """Parse a JSON `StringSpan` strictly into an owned `Mode.eager` document (works at `comptime`).
     """
-    return try_parse_json[Mode.Eager, index_keys=index_keys](src.as_bytes())
+    return try_parse_json[Mode.eager, index_keys=index_keys](src.as_bytes())
 
 
 @inline(.always)
 def parse_json[
-    mode: Mode = .Strict,
+    mode: Mode = .strict,
     *,
     index_keys: Bool = True,
 ](data: ImmSpan[Byte, _]) raises -> JsonDocument[mode, data.origin] where (
-    mode != Mode.Eager
+    mode != Mode.eager
 ):
     """Parse RFC 8259 JSON bytes into a lazy `JsonDocument[mode]`."""
     return try_parse_json[mode, index_keys=index_keys](data).take()
@@ -110,20 +110,20 @@ def parse_json[
     *,
     index_keys: Bool = True,
 ](data: ImmSpan[Byte, _]) raises -> JsonDocument[
-    Mode.Eager, ImmUntrackedOrigin
-] where (mode == Mode.Eager):
-    """Parse RFC 8259 JSON bytes strictly into an owned `JsonDocument[Mode.Eager]`.
+    Mode.eager, ImmUntrackedOrigin
+] where (mode == Mode.eager):
+    """Parse RFC 8259 JSON bytes strictly into an owned `JsonDocument[Mode.eager]`.
     """
-    return try_parse_json[Mode.Eager, index_keys=index_keys](data).take()
+    return try_parse_json[Mode.eager, index_keys=index_keys](data).take()
 
 
 @inline(.always)
 def parse_json[
-    mode: Mode = .Strict,
+    mode: Mode = .strict,
     *,
     index_keys: Bool = True,
 ](src: StringSpan) raises -> JsonDocument[mode, src.origin] where (
-    mode != Mode.Eager
+    mode != Mode.eager
 ):
     """Parse an RFC 8259 JSON string into a lazy `JsonDocument[mode]`."""
     return try_parse_json[mode, index_keys=index_keys](src.as_bytes()).take()
@@ -135,11 +135,11 @@ def parse_json[
     *,
     index_keys: Bool = True,
 ](src: StringSpan) raises -> JsonDocument[
-    Mode.Eager, ImmUntrackedOrigin
-] where (mode == Mode.Eager):
-    """Parse an RFC 8259 JSON string strictly into an owned `JsonDocument[Mode.Eager]`.
+    Mode.eager, ImmUntrackedOrigin
+] where (mode == Mode.eager):
+    """Parse an RFC 8259 JSON string strictly into an owned `JsonDocument[Mode.eager]`.
     """
-    return try_parse_json[Mode.Eager, index_keys=index_keys](
+    return try_parse_json[Mode.eager, index_keys=index_keys](
         src.as_bytes()
     ).take()
 
@@ -160,13 +160,13 @@ struct JsonParser(Movable):
         self._backslashes = List[UInt32]()
 
     def parse[
-        mode: Mode = .Strict,
+        mode: Mode = .strict,
         *,
         index_keys: Bool = True,
     ](mut self, data: ImmSpan[Byte, _]) raises -> JsonDocument[
         mode, data.origin
-    ] where (mode != Mode.Eager):
-        comptime strict = mode != Mode.Trusted
+    ] where (mode != Mode.eager):
+        comptime strict = mode != Mode.trusted
         var tape = parse_tape_with_workspace[strict, False, index_keys, False](
             data, self._positions, self._backslashes
         ).take()
@@ -179,24 +179,24 @@ struct JsonParser(Movable):
         *,
         index_keys: Bool = True,
     ](mut self, data: ImmSpan[Byte, _]) raises -> JsonDocument[
-        Mode.Eager, ImmUntrackedOrigin
-    ] where (mode == Mode.Eager):
+        Mode.eager, ImmUntrackedOrigin
+    ] where (mode == Mode.eager):
         var tape = parse_tape_with_workspace[True, True, index_keys, False](
             data, self._positions, self._backslashes
         ).take()
         var nodes, key_index, arena, array_slots, root_idx = tape^.into_parts()
         var store = _Store(key_index^, arena^, array_slots^)
-        return JsonDocument[Mode.Eager, ImmUntrackedOrigin](
+        return JsonDocument[Mode.eager, ImmUntrackedOrigin](
             ImmSpan[Byte, ImmUntrackedOrigin](), nodes^, store^, root_idx
         )
 
     def parse[
-        mode: Mode = .Strict,
+        mode: Mode = .strict,
         *,
         index_keys: Bool = True,
     ](mut self, src: StringSpan) raises -> JsonDocument[
         mode, src.origin
-    ] where (mode != Mode.Eager):
+    ] where (mode != Mode.eager):
         return self.parse[mode, index_keys=index_keys](src.as_bytes())
 
     def parse[
@@ -204,18 +204,18 @@ struct JsonParser(Movable):
         *,
         index_keys: Bool = True,
     ](mut self, src: StringSpan) raises -> JsonDocument[
-        Mode.Eager, ImmUntrackedOrigin
-    ] where (mode == Mode.Eager):
-        return self.parse[Mode.Eager, index_keys=index_keys](src.as_bytes())
+        Mode.eager, ImmUntrackedOrigin
+    ] where (mode == Mode.eager):
+        return self.parse[Mode.eager, index_keys=index_keys](src.as_bytes())
 
     def parse_padded[
-        mode: Mode = .Strict,
+        mode: Mode = .strict,
         *,
         index_keys: Bool = True,
     ](mut self, ref padded: PaddedJson) raises -> JsonDocument[
         mode, ImmOrigin(origin_of(padded))
-    ] where (mode != Mode.Eager):
-        comptime strict = mode != Mode.Trusted
+    ] where (mode != Mode.eager):
+        comptime strict = mode != Mode.trusted
         var data = padded.as_bytes()
         var tape = parse_tape_with_workspace[strict, False, index_keys, True](
             data, self._positions, self._backslashes
@@ -231,24 +231,24 @@ struct JsonParser(Movable):
         *,
         index_keys: Bool = True,
     ](mut self, ref padded: PaddedJson) raises -> JsonDocument[
-        Mode.Eager, ImmUntrackedOrigin
-    ] where (mode == Mode.Eager):
+        Mode.eager, ImmUntrackedOrigin
+    ] where (mode == Mode.eager):
         var data = padded.as_bytes()
         var tape = parse_tape_with_workspace[True, True, index_keys, True](
             data, self._positions, self._backslashes
         ).take()
         var nodes, key_index, arena, array_slots, root_idx = tape^.into_parts()
         var store = _Store(key_index^, arena^, array_slots^)
-        return JsonDocument[Mode.Eager, ImmUntrackedOrigin](
+        return JsonDocument[Mode.eager, ImmUntrackedOrigin](
             ImmSpan[Byte, ImmUntrackedOrigin](), nodes^, store^, root_idx
         )
 
 
-struct JsonFile[mode: Mode = Mode.Strict](Boolable, Movable, Sized, Writable):
+struct JsonFile[mode: Mode = Mode.strict](Boolable, Movable, Sized, Writable):
     """Owning handle pairing a memory-mapped JSON file with its parsed `JsonDocument`.
 
     `doc` is declared before `_file` so the tape drops before the mapping unmaps.
-    In `Mode.Eager`, the file is unmapped immediately after materialization.
+    In `Mode.eager`, the file is unmapped immediately after materialization.
     """
 
     var doc: JsonDocument[Self.mode, ImmUntrackedOrigin]
@@ -338,7 +338,7 @@ struct JsonFile[mode: Mode = Mode.Strict](Boolable, Movable, Sized, Writable):
     def eager_items(
         ref self,
     ) -> JsonStrItemIter[ImmOrigin(origin_of(self))] where (
-        Self.mode == Mode.Eager
+        Self.mode == Mode.eager
     ):
         return self.root().eager_items()
 
@@ -365,9 +365,9 @@ struct JsonFile[mode: Mode = Mode.Strict](Boolable, Movable, Sized, Writable):
 
 
 def parse_json_file[
-    mode: Mode = .Strict, PathLike: StdPathLike = String
+    mode: Mode = .strict, PathLike: StdPathLike = String
 ](path: PathLike) raises -> JsonFile[mode]:
-    """Memory-map and parse a JSON file with zero copy (`Mode.Eager` unmaps immediately).
+    """Memory-map and parse a JSON file with zero copy (`Mode.eager` unmaps immediately).
     """
     var mf = MappedFile(path)
     # SAFETY: In lazy modes `mf` is moved into `JsonFile._file` and declared
@@ -378,7 +378,7 @@ def parse_json_file[
         .unsafe_origin_cast[ImmUntrackedOrigin](),
         length=len(mf),
     )
-    comptime if case .Eager = mode:
+    comptime if case .eager = mode:
         var res = parse_tape[True, True](raw)
         if res.is_err():
             raise res^.unsafe_take_error()
@@ -386,7 +386,7 @@ def parse_json_file[
             res^.unsafe_take_value().into_parts()
         )
         var store = _Store(key_index^, arena^, array_slots^)
-        var doc = JsonDocument[Mode.Eager, ImmUntrackedOrigin](
+        var doc = JsonDocument[Mode.eager, ImmUntrackedOrigin](
             ImmSpan[Byte, ImmUntrackedOrigin](), nodes^, store^, root_idx
         )
         mf.close()
@@ -395,7 +395,7 @@ def parse_json_file[
             Optional[MappedFile](None),
         )
     else:
-        comptime strict = mode != Mode.Trusted
+        comptime strict = mode != Mode.trusted
         var res = parse_tape[strict](raw)
         if res.is_err():
             raise res^.unsafe_take_error()

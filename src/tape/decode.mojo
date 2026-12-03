@@ -49,7 +49,7 @@ def _decode_string_to_buf_impl[
     """
     var n = len(raw)
     var src = raw.unsafe_ptr()
-    if (flags & NodeFlags.HAS_ESCAPE) == 0:
+    if (flags & NodeFlags.has_escape) == 0:
         if n > 0:
             unsafe_memcpy(dest=dst, src=src, count=n)
         return n
@@ -162,7 +162,7 @@ def _decode_string_to_buf_impl[
 def decode_string_to_buf_unchecked(
     raw: ImmSpan[Byte, _], flags: UInt8, dst: MutPointer[Byte, _]
 ) -> Int:
-    """Unchecked fast string decode directly into `dst` (for `Mode.Eager` arena).
+    """Unchecked fast string decode directly into `dst` (for `Mode.eager` arena).
     """
     var err_msg: StaticString = ""
     return _decode_string_to_buf_impl[False](raw, flags, dst, err_msg)
@@ -171,22 +171,22 @@ def decode_string_to_buf_unchecked(
 def decode_string(raw: ImmSpan[Byte, _], flags: UInt8) -> Result[String]:
     """Decode a JSON string body with validation into an owned `String`."""
     var n = len(raw)
-    if (flags & NodeFlags.HAS_ESCAPE) == 0:
-        return .Ok(String(StringSpan(unsafe_from_utf8=raw)))
+    if (flags & NodeFlags.has_escape) == 0:
+        return .ok(String(StringSpan(unsafe_from_utf8=raw)))
     var out = String(capacity_bytes=n)
     var dst = out.unsafe_ptr_mut(n)
     var err_msg: StaticString = ""
     var written = _decode_string_to_buf_impl[True](raw, flags, dst, err_msg)
     if written < 0:
-        return .Err(Error(err_msg))
+        return .err(Error(err_msg))
     out.resize(unsafe_uninit_length=written)
-    return .Ok(out^)
+    return .ok(out^)
 
 
 def decode_string_unchecked(raw: ImmSpan[Byte, _], flags: UInt8) -> String:
     """Unchecked fast string decode into an owned `String`."""
     var n = len(raw)
-    if (flags & NodeFlags.HAS_ESCAPE) == 0:
+    if (flags & NodeFlags.has_escape) == 0:
         return String(StringSpan(unsafe_from_utf8=raw))
     var out = String(capacity_bytes=n)
     var dst = out.unsafe_ptr_mut(n)
@@ -202,7 +202,7 @@ def decode_string_to_writer[
     """Stream a decoded JSON string directly into `w` with zero heap allocation.
     """
     var n = len(raw)
-    if (flags & NodeFlags.HAS_ESCAPE) == 0:
+    if (flags & NodeFlags.has_escape) == 0:
         if n > 0:
             w.write_string(StringSpan(unsafe_from_utf8=raw))
         return

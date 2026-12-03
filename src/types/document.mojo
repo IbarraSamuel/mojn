@@ -1,4 +1,4 @@
-"""Owning `JsonDocument` handle and single-pass `Mode.Eager` materializer."""
+"""Owning `JsonDocument` handle and single-pass `Mode.eager` materializer."""
 
 from std.collections import ImmSpan, List, Span
 from std.memory import ImmPointer, Pointer, unsafe_memcpy
@@ -30,10 +30,10 @@ from .view import (
 
 def _materialize_eager(
     data: ImmSpan[Byte, _], var tape: _ParsedTape
-) -> JsonDocument[Mode.Eager, ImmUntrackedOrigin]:
+) -> JsonDocument[Mode.eager, ImmUntrackedOrigin]:
     """Single-pass materialization into owned arena & inline 64-bit scalar nodes.
 
-    After this returns, the resulting `JsonDocument[Mode.Eager]` has zero
+    After this returns, the resulting `JsonDocument[Mode.eager]` has zero
     lifetime dependency on `data` and every string, key, integer, float, and
     array element is accessible in O(1).
     """
@@ -48,7 +48,7 @@ def _materialize_eager(
     for i in range(n_nodes):
         ref node = n_ptr[unsafe_offset=i]
         total_bytes += Int(node.key_len)
-        if node.kind == NodeKind.String:
+        if node.kind == NodeKind.string:
             total_bytes += Int(node.len)
 
     # SAFETY: `arena` is written monotonically up to `arena_pos` and truncated
@@ -71,14 +71,14 @@ def _materialize_eager(
             )
             node.key_start = UInt32(dst_start)
             node.key_len = UInt32(written)
-            node.key_flags &= ~NodeFlags.HAS_ESCAPE
+            node.key_flags &= ~NodeFlags.has_escape
             node.key_tag = (
                 arena_ptr[unsafe_offset=dst_start] if written > 0 else 0
             )
             arena_pos += written
 
         match node.kind:
-            case .String:
+            case .string:
                 var s_raw = Span(
                     unsafe_ptr=src_ptr.unsafe_offset(Int(node.start)),
                     length=Int(node.len),
@@ -89,9 +89,9 @@ def _materialize_eager(
                 )
                 node.start = UInt32(dst_start)
                 node.len = UInt32(written)
-                node.flags &= ~NodeFlags.HAS_ESCAPE
+                node.flags &= ~NodeFlags.has_escape
                 arena_pos += written
-            case .Integer:
+            case .integer:
                 var raw = Span(
                     unsafe_ptr=src_ptr.unsafe_offset(Int(node.start)),
                     length=Int(node.len),
@@ -103,14 +103,14 @@ def _materialize_eager(
                     var ru = decode_uint64(raw)
                     if ru.is_ok():
                         node.pack_u64(ru.unsafe_take_value())
-                        node.flags |= NodeFlags.IS_UNSIGNED
+                        node.flags |= NodeFlags.is_unsigned
                     else:
                         # Very large integer outside 64-bit range -> promote to Float64
                         var fv = decode_float64_unchecked(raw)
                         var bits = Pointer(to=fv).unsafe_bitcast[UInt64]()[]
-                        node.kind = NodeKind.Float
+                        node.kind = NodeKind.float
                         node.pack_u64(bits)
-            case .Float:
+            case .float:
                 var raw = Span(
                     unsafe_ptr=src_ptr.unsafe_offset(Int(node.start)),
                     length=Int(node.len),
@@ -132,7 +132,7 @@ def _materialize_eager(
             s_ptr[unsafe_offset=i].key_len_flags = new_len
 
     var store = _Store(key_index^, arena^, array_slots^)
-    return JsonDocument[Mode.Eager, ImmUntrackedOrigin](
+    return JsonDocument[Mode.eager, ImmUntrackedOrigin](
         ImmSpan[Byte, ImmUntrackedOrigin](), nodes^, store^, root_idx
     )
 
@@ -143,8 +143,8 @@ struct JsonDocument[
 ](Boolable, Movable, Sized, Writable):
     """Owning handle for a parsed JSON document.
 
-    In lazy modes (`Mode.Strict`, `Mode.Trusted`), borrows the source byte span
-    (`origin`). In `Mode.Eager`, owns its materialized arena and inline scalar
+    In lazy modes (`Mode.strict`, `Mode.trusted`), borrows the source byte span
+    (`origin`). In `Mode.eager`, owns its materialized arena and inline scalar
     values with no source lifetime dependency.
     """
 
@@ -169,7 +169,7 @@ struct JsonDocument[
     def root(ref self) -> Json[ImmOrigin(origin_of(self)), Self.mode]:
         """Return the root `Json` value view."""
         var doc_p: ImmPointer[Byte, ImmOrigin(origin_of(self))]
-        comptime if case .Eager = Self.mode:
+        comptime if case .eager = Self.mode:
             doc_p = (
                 self.store.arena.unsafe_ptr()
                 .unsafe_mut_cast[False]()
@@ -237,7 +237,7 @@ struct JsonDocument[
     @inline(.always)
     def __len__(self) -> Int:
         ref n = self.nodes.unsafe_ptr()[unsafe_offset=Int(self.root_idx)]
-        if n.kind == NodeKind.Object or n.kind == NodeKind.Array:
+        if n.kind == NodeKind.object or n.kind == NodeKind.array:
             return Int(n.len)
         return 0
 
@@ -259,7 +259,7 @@ struct JsonDocument[
     def eager_items(
         ref self,
     ) -> JsonStrItemIter[ImmOrigin(origin_of(self))] where (
-        Self.mode == Mode.Eager
+        Self.mode == Mode.eager
     ):
         return self.root().eager_items()
 

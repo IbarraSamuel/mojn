@@ -39,23 +39,23 @@ Fast, RFC 8259 compliant flat-tape JSON parser, zero-copy views, and compile-tim
 ## Features
 
 ### Flat-Tape Parser & Modes (`Mode`)
-- **`Mode.Strict` (default)**: Single-pass iterative flat-tape parser with full RFC 8259 validation — 16-byte SIMD ASCII fast-path RFC 3629 UTF-8 validation, strict number grammar, escape & UTF-16 surrogate pair decoding/validation, 512-level nesting depth limit, and cold-path 1-based `line:col` parse errors. Borrows the input buffer (`Span[Byte]` or `StringSpan`) with zero copies.
-- **`Mode.Eager`**: Strict RFC 8259 validation followed by single-pass materialization into an owned contiguous byte arena with inline 64-bit decoded scalars (`Int64`, `UInt64`, `Float64`). The resulting `JsonDocument[Mode.Eager]` has **no lifetime dependency on the source buffer** and guarantees O(1) zero-copy `as_str()`, `key_str()`, `eager_items()`, and direct scalar loads.
-- **`Mode.Trusted`**: Lazy zero-copy flat-tape parser that skips parse-time validation for maximum throughput (~1 GB/s) on trusted JSON payloads.
+- **`Mode.strict` (default)**: Single-pass iterative flat-tape parser with full RFC 8259 validation — 16-byte SIMD ASCII fast-path RFC 3629 UTF-8 validation, strict number grammar, escape & UTF-16 surrogate pair decoding/validation, 512-level nesting depth limit, and cold-path 1-based `line:col` parse errors. Borrows the input buffer (`Span[Byte]` or `StringSpan`) with zero copies.
+- **`Mode.eager`**: Strict RFC 8259 validation followed by single-pass materialization into an owned contiguous byte arena with inline 64-bit decoded scalars (`Int64`, `UInt64`, `Float64`). The resulting `JsonDocument[Mode.eager]` has **no lifetime dependency on the source buffer** and guarantees O(1) zero-copy `as_str()`, `key_str()`, `eager_items()`, and direct scalar loads.
+- **`Mode.trusted`**: Lazy zero-copy flat-tape parser that skips parse-time validation for maximum throughput (~1 GB/s) on trusted JSON payloads.
 
 ### Ergonomic Zero-Copy Views & Fast Paths
 - **Compact 32-byte `Json` views**: `TrivialRegisterPassable` value handles with chained navigation (`doc["server"]["ports"][0]`), negative array indexing (`doc["items"][-1]`), and safe missing-chain propagation (`doc["missing"]["nested"][0].is_missing()`).
-- **Safe inspection & lookup**: `doc.get("k") -> Optional[Json]`, `doc.get(i) -> Optional[Json]`, `"k" in doc`, `len(doc)`, `val.kind() -> KindTag`, `val.is_kind(Kind.Object)`, `val.is_null()`, `val.is_missing()`, `Bool(val)`.
-- **Zero-overhead unchecked casts (`Kind`)**: `val[Kind.Null]`, `val[Kind.Boolean]`, `val[Kind.Integer]`, `val[Kind.Float]`, `val[Kind.String]`, `val[Kind.Str]` (`StringSpan`), `val[Kind.Array]` (`JsonArray`), and `val[Kind.Object]` (`JsonObject`).
+- **Safe inspection & lookup**: `doc.get("k") -> Optional[Json]`, `doc.get(i) -> Optional[Json]`, `"k" in doc`, `len(doc)`, `val.kind() -> KindTag`, `val.is_kind(Kind.object)`, `val.is_null()`, `val.is_missing()`, `Bool(val)`.
+- **Zero-overhead unchecked casts (`Kind`)**: `val[Kind.null]`, `val[Kind.boolean]`, `val[Kind.integer]`, `val[Kind.float]`, `val[Kind.string]`, `val[Kind.str]` (`StringSpan`), `val[Kind.array]` (`JsonArray`), and `val[Kind.object]` (`JsonObject`).
 - **Adaptive object key lookup**: Objects with ≤ 8 keys use an inline scan with a cached first-byte `key_tag` (zero hash table allocation). Larger objects automatically promote into an open-addressing `KeyIndex` for O(1) lookups, handling escaped keys and last-write-wins duplicate keys.
 - **O(1) array indexing**: Scalar arrays use a `CONTIGUOUS` fast path (direct index arithmetic); nested arrays with > 8 elements build a flat `SLOTTED` index table.
-- **Zero-copy strings & streaming**: `string_span()` (zero-copy when unescaped in lazy modes, always `Some` in `Mode.Eager`), `as_str()` (guaranteed O(1) in `Mode.Eager`), and `write_string_to(writer)` for zero-allocation unescaping directly into any `Writer`.
+- **Zero-copy strings & streaming**: `string_span()` (zero-copy when unescaped in lazy modes, always `Some` in `Mode.eager`), `as_str()` (guaranteed O(1) in `Mode.eager`), and `write_string_to(writer)` for zero-allocation unescaping directly into any `Writer`.
 - **Zero-allocation iterators**: `for elem in arr`, `obj.keys()`, `obj.items()`, `obj.items_span()`, and `obj.eager_items()`.
 - **Direct view serialization**: `Json`, `JsonDocument`, `JsonFile`, `JsonObject`, and `JsonArray` all implement `Writable`, so `String(doc)` or `print(val)` emits compact RFC 8259 JSON directly.
 
 ### Files & Compile-Time Parsing
-- **Zero-copy memory-mapped files**: `parse_json_file(path)` memory-maps JSON files via `mmap` and returns an owning `JsonFile[mode]`. In `Mode.Eager`, the file is unmapped immediately after materialization.
-- **Compile-time (`comptime`) parsing**: Parse embedded JSON literals at compile time with `try_parse_json[Mode.Eager]` and `materialize[...]().take()`.
+- **Zero-copy memory-mapped files**: `parse_json_file(path)` memory-maps JSON files via `mmap` and returns an owning `JsonFile[mode]`. In `Mode.eager`, the file is unmapped immediately after materialization.
+- **Compile-time (`comptime`) parsing**: Parse embedded JSON literals at compile time with `try_parse_json[Mode.eager]` and `materialize[...]().take()`.
 
 ### Bidirectional Compile-Time Reflection Serde
 - **Zero-tape direct streaming deserializer**: `from_json[T](src)` / `try_from_json[T](src)` streams JSON directly into `MaybeUninit[T]` without allocating an intermediate tape or hash index (with automatic partial-initialization cleanup on error).
@@ -157,7 +157,7 @@ struct User(Copyable, Movable):
 def main() raises:
     # 1. Dynamic zero-copy view
     var doc = parse_json('{"userId":1,"displayName":"Alice","roles":["admin"]}')
-    print(doc["displayName"][Kind.Str], doc["roles"][0][Kind.Str])
+    print(doc["displayName"][Kind.str], doc["roles"][0][Kind.str])
 
     # 2. Fast zero-tape struct deserialization
     var user = from_json[User]('{"userId":1,"displayName":"Alice"}')
@@ -172,14 +172,14 @@ def main() raises:
 
 ### Parsing Modes & Ownership
 
-Choose `Mode.Strict` (default) for validated zero-copy views, `Mode.Trusted` for maximum throughput on trusted input, or `Mode.Eager` when the parsed document must outlive the source buffer or when you want O(1) unescaped string views and pre-decoded 64-bit numbers.
+Choose `Mode.strict` (default) for validated zero-copy views, `Mode.trusted` for maximum throughput on trusted input, or `Mode.eager` when the parsed document must outlive the source buffer or when you want O(1) unescaped string views and pre-decoded 64-bit numbers.
 
 ```mojo
 from mojn import JsonDocument, Kind, Mode, parse_json
 
 
-def load_owned(var raw: String) raises -> JsonDocument[Mode.Eager]:
-    var doc = parse_json[Mode.Eager](raw)
+def load_owned(var raw: String) raises -> JsonDocument[Mode.eager]:
+    var doc = parse_json[Mode.eager](raw)
     _ = raw^  # Source buffer is dropped; `doc` owns its materialized arena
     return doc^
 
@@ -189,11 +189,11 @@ def main() raises:
 
     # Strict lazy zero-copy (default)
     var strict_doc = parse_json(raw)
-    print(strict_doc["msg"][Kind.String])  # Decodes escapes on demand
+    print(strict_doc["msg"][Kind.string])  # Decodes escapes on demand
 
     # Trusted lazy zero-copy (skips validation for peak throughput)
-    var trusted_doc = parse_json[Mode.Trusted](raw)
-    print(trusted_doc["count"][Kind.Integer])
+    var trusted_doc = parse_json[Mode.trusted](raw)
+    print(trusted_doc["count"][Kind.integer])
 
     # Eager owned document (outlives source buffer, guaranteed O(1) as_str())
     var eager_doc = load_owned(String(raw))
@@ -203,7 +203,7 @@ def main() raises:
 
 ### Dynamic Views, Fast Casts & Iterators
 
-Missing keys and out-of-bounds indices propagate safely as `KindTag.Missing` instead of raising, so deep optional lookups never require nested `try` blocks.
+Missing keys and out-of-bounds indices propagate safely as `KindTag.missing` instead of raising, so deep optional lookups never require nested `try` blocks.
 
 ```mojo
 from mojn import Kind, KindTag, Mode, parse_json
@@ -211,15 +211,15 @@ from mojn import Kind, KindTag, Mode, parse_json
 
 def main() raises:
     var src = '{"server":{"host":"127.0.0.1","ports":[80,443]},"msg":"hi\\nthere"}'
-    var doc = parse_json[Mode.Eager](src)
+    var doc = parse_json[Mode.eager](src)
 
     # Chained lookup + negative array indexing
-    print(doc["server"]["host"][Kind.Str])      # 127.0.0.1
-    print(doc["server"]["ports"][-1][Kind.Integer])  # 443
+    print(doc["server"]["host"][Kind.str])      # 127.0.0.1
+    print(doc["server"]["ports"][-1][Kind.integer])  # 443
 
     # Missing-chain propagation
     var missing = doc["does"]["not"]["exist"][0]
-    print(missing.is_missing(), missing.kind() == KindTag.Missing)  # True True
+    print(missing.is_missing(), missing.kind() == KindTag.missing)  # True True
 
     # Safe `get` and membership test
     if "server" in doc:
@@ -227,12 +227,12 @@ def main() raises:
             print("Port count:", len(ports))
 
     # Typed container views & zero-allocation iteration
-    var arr = doc["server"]["ports"][Kind.Array]
+    var arr = doc["server"]["ports"][Kind.array]
     for port in arr:
-        print(port[Kind.Integer])
+        print(port[Kind.integer])
 
-    var obj = doc["server"][Kind.Object]
-    for key, val in obj.eager_items():  # Zero-alloc (StringSpan, Json) in Mode.Eager
+    var obj = doc["server"][Kind.object]
+    for key, val in obj.eager_items():  # Zero-alloc (StringSpan, Json) in Mode.eager
         print(key, "=", val)
 
     # Stream unescaped strings directly into any Writer without heap allocation
@@ -252,16 +252,16 @@ from mojn import Kind, Mode, parse_json_file
 def main() raises:
     # Lazy zero-copy mmap (mapping stays alive inside `JsonFile` until drop)
     var f_strict = parse_json_file("config.json")
-    print(f_strict["name"][Kind.Str])
+    print(f_strict["name"][Kind.str])
 
     # Eager mmap (materializes into owned arena and immediately unmaps the file)
-    var f_eager = parse_json_file[Mode.Eager]("config.json")
+    var f_eager = parse_json_file[Mode.eager]("config.json")
     print(f_eager["name"].as_str())
 ```
 
 ### Compile-Time (`comptime`) JSON Parsing
 
-Parse embedded configuration or schema JSON at compile time using `try_parse_json[Mode.Eager]`:
+Parse embedded configuration or schema JSON at compile time using `try_parse_json[Mode.eager]`:
 
 ```mojo
 from mojn import Kind, Mode, try_parse_json
@@ -269,10 +269,10 @@ from mojn import Kind, Mode, try_parse_json
 
 def main() raises:
     comptime EMBEDDED = '{"service":"mojn","workers":8}'
-    comptime PARSED = try_parse_json[Mode.Eager](EMBEDDED)
+    comptime PARSED = try_parse_json[Mode.eager](EMBEDDED)
 
     var doc = materialize[PARSED]().take()
-    print(doc["service"].as_str(), doc["workers"][Kind.Integer])
+    print(doc["service"].as_str(), doc["workers"][Kind.integer])
 ```
 
 ### Non-Raising Error Handling (`Result`)
@@ -479,9 +479,9 @@ def main() raises:
 
 | Mode | Validation | Source Lifetime | Zero-Copy `StringSpan` | Scalar Storage | Best For |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| `Mode.Strict` *(default)* | Full RFC 8259 + UTF-8 | Borrows input buffer | Unescaped strings (`string_span()` / `Kind.Str`) | Decoded lazily | General-purpose zero-copy parsing |
-| `Mode.Eager` | Full RFC 8259 + UTF-8 | **Owned** (outlives source) | **All strings** (`as_str()` / `eager_items()`) | Inline 64-bit (`Int64`/`UInt64`/`Float64`) | Cached documents, `comptime`, repeated lookups |
-| `Mode.Trusted` | Skipped at parse time | Borrows input buffer | Unescaped strings (`string_span()` / `Kind.Str`) | Decoded lazily | Peak throughput on trusted/internal JSON |
+| `Mode.strict` *(default)* | Full RFC 8259 + UTF-8 | Borrows input buffer | Unescaped strings (`string_span()` / `Kind.str`) | Decoded lazily | General-purpose zero-copy parsing |
+| `Mode.eager` | Full RFC 8259 + UTF-8 | **Owned** (outlives source) | **All strings** (`as_str()` / `eager_items()`) | Inline 64-bit (`Int64`/`UInt64`/`Float64`) | Cached documents, `comptime`, repeated lookups |
+| `Mode.trusted` | Skipped at parse time | Borrows input buffer | Unescaped strings (`string_span()` / `Kind.str`) | Decoded lazily | Peak throughput on trusted/internal JSON |
 
 ### Supported Serde Types
 
@@ -527,7 +527,7 @@ Single-core throughput measured on **Apple M1** with **Mojo 1.3.0 nightly** (`mo
 | `open_cursor` / `CursorParser` (`twitter.json` sparse query) | **2,860 – 2,915 MB/s** (`Strict`) / **3,480 – 3,820 MB/s** (`Trusted`) |
 | `JsonParser.parse_padded[index_keys=False]` (`citm_catalog.json`) | **2,530 – 2,580 MB/s** (`Strict`) / **2,325 – 2,370 MB/s** (`Eager`) |
 | `JsonParser.parse_padded[index_keys=False]` (`twitter.json`) | **1,980 – 2,100 MB/s** (`Strict`) / **2,620 – 2,660 MB/s** (`Trusted`) |
-| `dom_read` (`wide_struct`, `Mode.Eager` + `KeyIndex`) | **23,600 – 24,300 MB/s** |
+| `dom_read` (`wide_struct`, `Mode.eager` + `KeyIndex`) | **23,600 – 24,300 MB/s** |
 
 Run the built-in benchmark suite on your own hardware:
 

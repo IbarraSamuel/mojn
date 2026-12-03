@@ -31,24 +31,24 @@ def main() raises:
     var nbytes = Float64(corpus.byte_length())
     var iters = 20
 
-    # 1. Mode.Strict flat-tape parse
+    # 1. Mode.strict flat-tape parse
     var t0 = perf_counter_ns()
     for _ in range(iters):
-        var doc = parse_json[Mode.Strict](corpus)
+        var doc = parse_json[Mode.strict](corpus)
         _ = len(doc)
     var dt_strict = Float64(perf_counter_ns() - t0) / Float64(iters)
 
-    # 2. Mode.Trusted flat-tape parse
+    # 2. Mode.trusted flat-tape parse
     t0 = perf_counter_ns()
     for _ in range(iters):
-        var doc = parse_json[Mode.Trusted](corpus)
+        var doc = parse_json[Mode.trusted](corpus)
         _ = len(doc)
     var dt_trusted = Float64(perf_counter_ns() - t0) / Float64(iters)
 
-    # 3. Mode.Eager parse + materialize
+    # 3. Mode.eager parse + materialize
     t0 = perf_counter_ns()
     for _ in range(iters):
-        var doc = parse_json[Mode.Eager](corpus)
+        var doc = parse_json[Mode.eager](corpus)
         _ = len(doc)
     var dt_eager = Float64(perf_counter_ns() - t0) / Float64(iters)
 
@@ -62,7 +62,7 @@ def main() raises:
     # 5. Tape + `take[List[BenchItem]]`
     t0 = perf_counter_ns()
     for _ in range(iters):
-        var doc = parse_json[Mode.Strict](corpus)
+        var doc = parse_json[Mode.strict](corpus)
         items = doc.take[List[BenchItem]]()
     var dt_tape_take = Float64(perf_counter_ns() - t0) / Float64(iters)
 

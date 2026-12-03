@@ -4,14 +4,14 @@
 __enum KindTag(Equatable, ImplicitlyCopyable, Writable):
     """Runtime kind tag returned by `Json.kind()`."""
 
-    case Null
-    case Boolean
-    case Integer
-    case Float
-    case String
-    case Array
-    case Object
-    case Missing
+    case null
+    case boolean
+    case integer
+    case float
+    case string
+    case array
+    case object
+    case missing
 
     @inline(.always)
     def __eq__[id: Int](self, other: _Kind[id]) -> Bool:
@@ -25,22 +25,22 @@ __enum KindTag(Equatable, ImplicitlyCopyable, Writable):
 
     def write_to(self, mut w: Some[Writer]):
         match self:
-            case .Null:
-                w.write("Null")
-            case .Boolean:
-                w.write("Boolean")
-            case .Integer:
-                w.write("Integer")
-            case .Float:
-                w.write("Float")
-            case .String:
-                w.write("String")
-            case .Array:
-                w.write("Array")
-            case .Object:
-                w.write("Object")
-            case .Missing:
-                w.write("Missing")
+            case .null:
+                w.write("null")
+            case .boolean:
+                w.write("boolean")
+            case .integer:
+                w.write("integer")
+            case .float:
+                w.write("float")
+            case .string:
+                w.write("string")
+            case .array:
+                w.write("array")
+            case .object:
+                w.write("object")
+            case .missing:
+                w.write("missing")
 
 
 @fieldwise_init
@@ -68,35 +68,35 @@ struct _Kind[id: Int](Equatable, TrivialRegisterPassable, Writable):
     def write_to(self, mut w: Some[Writer]):
         comptime match Self.id:
             case 0:
-                w.write("Null")
+                w.write("null")
             case 1:
-                w.write("Boolean")
+                w.write("boolean")
             case 2:
-                w.write("Integer")
+                w.write("integer")
             case 3:
-                w.write("Float")
+                w.write("float")
             case 4:
-                w.write("String")
+                w.write("string")
             case 5:
-                w.write("Array")
+                w.write("array")
             case 6:
-                w.write("Object")
+                w.write("object")
             case 8:
-                w.write("Str")
+                w.write("str")
             case _:
-                w.write("Missing")
+                w.write("missing")
 
 
 struct Kind:
-    """Public JSON value kinds (`Kind.String`, `Kind.Str`, `Kind.Integer`, etc.).
+    """Public JSON value kinds (`Kind.string`, `Kind.str`, `Kind.integer`, etc.).
     """
 
-    comptime Null = _Kind[0]()
-    comptime Boolean = _Kind[1]()
-    comptime Integer = _Kind[2]()
-    comptime Float = _Kind[3]()
-    comptime String = _Kind[4]()
-    comptime Array = _Kind[5]()
-    comptime Object = _Kind[6]()
-    comptime Missing = _Kind[7]()
-    comptime Str = _Kind[8]()
+    comptime null = _Kind[0]()
+    comptime boolean = _Kind[1]()
+    comptime integer = _Kind[2]()
+    comptime float = _Kind[3]()
+    comptime string = _Kind[4]()
+    comptime array = _Kind[5]()
+    comptime object = _Kind[6]()
+    comptime missing = _Kind[7]()
+    comptime str = _Kind[8]()

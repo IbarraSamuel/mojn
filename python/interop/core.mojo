@@ -391,12 +391,12 @@ def _key_to_py[
         ).unsafe_origin_cast[ImmUntrackedOrigin](),
         length=Int(node.key_len),
     )
-    comptime if mode == Mode.Eager:
+    comptime if mode == Mode.eager:
         return _py_str_from_span(key_span)
     else:
-        if (node.key_flags & NodeFlags.HAS_ESCAPE) == 0:
+        if (node.key_flags & NodeFlags.has_escape) == 0:
             return _py_str_from_span(key_span)
-        comptime if mode == Mode.Strict:
+        comptime if mode == Mode.strict:
             var decoded = decode_string_unchecked(key_span, node.key_flags)
             return _py_str_from_span(decoded.as_bytes())
         else:
@@ -436,7 +436,7 @@ def _node_to_py[
     ref node = nodes_ptr[unsafe_offset=Int(node_idx)]
 
     match node.kind:
-        case .Object:
+        case .object:
             var d_ptr = cpython.PyDict_New()
             if not d_ptr:
                 raise Error("PYERR")
@@ -458,7 +458,7 @@ def _node_to_py[
                 curr = child.next_sibling
             return d_obj^
 
-        case .Array:
+        case .array:
             var n = Int(node.len)
             var l_ptr = cpython.PyList_New(Py_ssize_t(n))
             if not l_ptr:
@@ -481,19 +481,19 @@ def _node_to_py[
                 curr = nodes_ptr[unsafe_offset=Int(curr)].next_sibling
             return l_obj^
 
-        case .String:
+        case .string:
             var raw = ImmSpan[Byte, ImmUntrackedOrigin](
                 unsafe_ptr=doc_ptr.unsafe_offset(
                     Int(node.start)
                 ).unsafe_origin_cast[ImmUntrackedOrigin](),
                 length=Int(node.len),
             )
-            comptime if mode == Mode.Eager:
+            comptime if mode == Mode.eager:
                 return _py_str_from_span(raw)
             else:
-                if (node.flags & NodeFlags.HAS_ESCAPE) == 0:
+                if (node.flags & NodeFlags.has_escape) == 0:
                     return _py_str_from_span(raw)
-                comptime if mode == Mode.Strict:
+                comptime if mode == Mode.strict:
                     var s = decode_string_unchecked(raw, node.flags)
                     return _py_str_from_span(s.as_bytes())
                 else:
@@ -503,8 +503,8 @@ def _node_to_py[
                     var s = res^.unsafe_take_value()
                     return _py_str_from_span(s.as_bytes())
 
-        case .Integer:
-            comptime if has_parse_int and mode != Mode.Eager:
+        case .integer:
+            comptime if has_parse_int and mode != Mode.eager:
                 var raw = ImmSpan[Byte, ImmUntrackedOrigin](
                     unsafe_ptr=doc_ptr.unsafe_offset(
                         Int(node.start)
@@ -514,8 +514,8 @@ def _node_to_py[
                 var raw_py = _py_str_from_span(raw)
                 return _call_one_arg(parse_int, raw_py, cache)
             else:
-                comptime if mode == Mode.Eager:
-                    if node.has_flag(NodeFlags.IS_UNSIGNED):
+                comptime if mode == Mode.eager:
+                    if node.has_flag(NodeFlags.is_unsigned):
                         var p = cpython.PyLong_FromSize_t(
                             c_size_t(node.unpack_u64())
                         )
@@ -553,15 +553,15 @@ def _node_to_py[
                     # Arbitrary-precision integer (> 64 bits)
                     return _py_big_int_from_span(raw, cache)
 
-        case .Float:
-            comptime if has_parse_float and mode != Mode.Eager:
+        case .float:
+            comptime if has_parse_float and mode != Mode.eager:
                 var raw = ImmSpan[Byte, ImmUntrackedOrigin](
                     unsafe_ptr=doc_ptr.unsafe_offset(
                         Int(node.start)
                     ).unsafe_origin_cast[ImmUntrackedOrigin](),
                     length=Int(node.len),
                 )
-                comptime if mode == Mode.Trusted:
+                comptime if mode == Mode.trusted:
                     var check = decode_float64(raw)
                     if not check.is_ok():
                         raise Error("Invalid JSON float value")
@@ -569,7 +569,7 @@ def _node_to_py[
                 return _call_one_arg(parse_float, raw_py, cache)
             else:
                 var fv: Float64
-                comptime if mode == Mode.Eager:
+                comptime if mode == Mode.eager:
                     var bits = node.unpack_u64()
                     fv = bitcast[.float64, 1](bits)
                 else:
@@ -579,7 +579,7 @@ def _node_to_py[
                         ).unsafe_origin_cast[ImmUntrackedOrigin](),
                         length=Int(node.len),
                     )
-                    comptime if mode == Mode.Strict:
+                    comptime if mode == Mode.strict:
                         fv = decode_float64_unchecked(raw)
                     else:
                         var res = decode_float64(raw)
@@ -591,24 +591,24 @@ def _node_to_py[
                     raise Error("PYERR")
                 return PythonObject(from_owned=p)
 
-        case .Boolean:
-            var bv = node.has_flag(NodeFlags.BOOL_TRUE)
+        case .boolean:
+            var bv = node.has_flag(NodeFlags.bool_true)
             var p = cpython.PyBool_FromLong(c_long(1) if bv else c_long(0))
             if not p:
                 raise Error("PYERR")
             return PythonObject(from_owned=p)
 
-        case .Null | .Empty:
+        case .null | .empty:
             return PythonObject(None)
 
 
 def _eager_doc_to_py(
-    ref doc: JsonDocument[Mode.Eager, ImmUntrackedOrigin],
+    ref doc: JsonDocument[Mode.eager, ImmUntrackedOrigin],
     node_idx: UInt32,
 ) raises -> PythonObject:
     var cache = _get_cache()
     var r = doc.root()
-    return _node_to_py[Mode.Eager, False, False](
+    return _node_to_py[Mode.eager, False, False](
         node_idx,
         r.doc_ptr,
         r.nodes_ptr,
@@ -620,21 +620,21 @@ def _eager_doc_to_py(
 
 def _node_kind_name(kind: NodeKind) -> StaticString:
     match kind:
-        case .Null:
+        case .null:
             return "null"
-        case .Boolean:
+        case .boolean:
             return "boolean"
-        case .Integer:
+        case .integer:
             return "integer"
-        case .Float:
+        case .float:
             return "float"
-        case .String:
+        case .string:
             return "string"
-        case .Array:
+        case .array:
             return "array"
-        case .Object:
+        case .object:
             return "object"
-        case .Empty:
+        case .empty:
             return "missing"
 
 
@@ -642,13 +642,13 @@ def _node_kind_name(kind: NodeKind) -> StaticString:
 
 
 struct NativeDocument(Movable, Writable):
-    """Owning native `JsonDocument[Mode.Eager]` exposed to Python for lazy O(1) queries.
+    """Owning native `JsonDocument[Mode.eager]` exposed to Python for lazy O(1) queries.
     """
 
-    var doc: JsonDocument[Mode.Eager, ImmUntrackedOrigin]
+    var doc: JsonDocument[Mode.eager, ImmUntrackedOrigin]
 
     def __init__(
-        out self, var doc: JsonDocument[Mode.Eager, ImmUntrackedOrigin]
+        out self, var doc: JsonDocument[Mode.eager, ImmUntrackedOrigin]
     ):
         self.doc = doc^
 
@@ -683,7 +683,7 @@ struct NativeDocument(Movable, Writable):
         if idx < 0 or idx >= len(self_ptr[].doc.nodes):
             return _raise_index_error("Node index out of range")
         ref node = self_ptr[].doc.nodes[idx]
-        if node.kind != NodeKind.Object and node.kind != NodeKind.Array:
+        if node.kind != NodeKind.object and node.kind != NodeKind.array:
             return _raise_type_error("JSON scalar value has no len()")
         return PythonObject(Int(node.len))
 
@@ -697,7 +697,7 @@ struct NativeDocument(Movable, Writable):
         if idx < 0 or idx >= len(self_ptr[].doc.nodes):
             return _raise_index_error("Node index out of range")
         ref node = self_ptr[].doc.nodes[idx]
-        if node.kind != NodeKind.Object:
+        if node.kind != NodeKind.object:
             return _raise_type_error("JSON value is not an object")
         var opt_span = cpython.PyUnicode_AsUTF8AndSize(key_obj._obj_ptr)
         guard case .some(span) = opt_span else:
@@ -727,7 +727,7 @@ struct NativeDocument(Movable, Writable):
         if idx < 0 or idx >= len(self_ptr[].doc.nodes):
             return _raise_index_error("Node index out of range")
         ref node = self_ptr[].doc.nodes[idx]
-        if node.kind != NodeKind.Array:
+        if node.kind != NodeKind.array:
             return _raise_type_error("JSON value is not an array")
         var n = Int(node.len)
         var elem_idx = Int(py=index_obj)
@@ -736,9 +736,9 @@ struct NativeDocument(Movable, Writable):
         if elem_idx < 0 or elem_idx >= n:
             return _raise_index_error("JSON array index out of range")
         var child_idx: UInt32
-        if node.has_flag(NodeFlags.CONTIGUOUS):
+        if node.has_flag(NodeFlags.contiguous):
             child_idx = node.first_child + UInt32(elem_idx)
-        elif node.has_flag(NodeFlags.SLOTTED):
+        elif node.has_flag(NodeFlags.slotted):
             child_idx = self_ptr[].doc.store.array_slots[
                 Int(node.start) + elem_idx
             ]
@@ -794,7 +794,7 @@ struct NativeDocument(Movable, Writable):
             var seg = StringSpan(unsafe_from_utf8=raw[seg_start:pos])
             ref cur_node = nodes_ptr[unsafe_offset=Int(curr_idx)]
 
-            if cur_node.kind == NodeKind.Object:
+            if cur_node.kind == NodeKind.object:
                 var next_idx: UInt32
                 if _segment_has_tilde(seg):
                     var decoded: String
@@ -812,14 +812,14 @@ struct NativeDocument(Movable, Writable):
                 if next_idx == NO_NODE:
                     return PythonObject(-1)
                 curr_idx = next_idx
-            elif cur_node.kind == NodeKind.Array:
+            elif cur_node.kind == NodeKind.array:
                 var elem_idx = _parse_pointer_index(seg)
                 var count = Int(cur_node.len)
                 if elem_idx < 0 or elem_idx >= count:
                     return PythonObject(-1)
-                if cur_node.has_flag(NodeFlags.CONTIGUOUS):
+                if cur_node.has_flag(NodeFlags.contiguous):
                     curr_idx = cur_node.first_child + UInt32(elem_idx)
-                elif cur_node.has_flag(NodeFlags.SLOTTED):
+                elif cur_node.has_flag(NodeFlags.slotted):
                     curr_idx = self_ptr[].doc.store.array_slots[
                         Int(cur_node.start) + elem_idx
                     ]
@@ -849,7 +849,7 @@ struct NativeDocument(Movable, Writable):
         if idx < 0 or idx >= len(self_ptr[].doc.nodes):
             return _raise_index_error("Node index out of range")
         ref node = self_ptr[].doc.nodes[idx]
-        if node.kind != NodeKind.Object:
+        if node.kind != NodeKind.object:
             return _raise_type_error("JSON value is not an object")
         var n = Int(node.len)
         var l_ptr = cpython.PyList_New(Py_ssize_t(n))
@@ -866,7 +866,7 @@ struct NativeDocument(Movable, Writable):
         var i = 0
         while curr != NO_NODE:
             ref child = nodes_ptr[unsafe_offset=Int(curr)]
-            var k_obj = _key_to_py[Mode.Eager](child, arena_ptr)
+            var k_obj = _key_to_py[Mode.eager](child, arena_ptr)
             if (
                 cpython.PyList_SetItem(
                     l_obj._obj_ptr, Py_ssize_t(i), k_obj^.steal_data()
@@ -960,7 +960,7 @@ def _loads_impl[
     parse_int: PythonObject,
     has_parse_int: Bool,
 ) raises -> PythonObject:
-    comptime strict = mode != Mode.Trusted
+    comptime strict = mode != Mode.trusted
     var nodes = List[Node]()
     var root_idx = UInt32(0)
     var err_msg = String()
@@ -1019,11 +1019,11 @@ def py_loads(
     var bytes = inp.as_span()
     var res: PythonObject
     if mode_id == 0:
-        res = _loads_impl[Mode.Strict](
+        res = _loads_impl[Mode.strict](
             bytes, parse_float, has_pf, parse_int, has_pi
         )
     else:
-        res = _loads_impl[Mode.Trusted](
+        res = _loads_impl[Mode.trusted](
             bytes, parse_float, has_pf, parse_int, has_pi
         )
     _ = inp^
@@ -1095,7 +1095,7 @@ def py_load_file(
     var out: PythonObject
     try:
         if mode_id == 0:
-            out = _dispatch_node_to_py[Mode.Strict](
+            out = _dispatch_node_to_py[Mode.strict](
                 root_idx,
                 doc_ptr,
                 nodes_ptr,
@@ -1106,7 +1106,7 @@ def py_load_file(
                 has_pi,
             )
         else:
-            out = _dispatch_node_to_py[Mode.Trusted](
+            out = _dispatch_node_to_py[Mode.trusted](
                 root_idx,
                 doc_ptr,
                 nodes_ptr,
@@ -1132,7 +1132,7 @@ def py_parse(data_obj: PythonObject) raises -> PythonObject:
         return PythonObject(from_owned=PyObjectPtr())
     var bytes = inp.as_span()
 
-    var doc_opt = Optional[JsonDocument[Mode.Eager, ImmUntrackedOrigin]](None)
+    var doc_opt = Optional[JsonDocument[Mode.eager, ImmUntrackedOrigin]](None)
     var err_msg = String()
     var failed = False
     var py = Python()
@@ -1147,7 +1147,7 @@ def py_parse(data_obj: PythonObject) raises -> PythonObject:
             )
             var store = _Store(key_index^, arena^, array_slots^)
             doc_opt = Optional(
-                JsonDocument[Mode.Eager, ImmUntrackedOrigin](
+                JsonDocument[Mode.eager, ImmUntrackedOrigin](
                     ImmSpan[Byte, ImmUntrackedOrigin](),
                     nodes^,
                     store^,
@@ -1164,7 +1164,7 @@ def py_parse_file(path_obj: PythonObject) raises -> PythonObject:
     """Parse a JSON file via mmap into an owned `NativeDocument` with the GIL released.
     """
     var path = String(py=path_obj)
-    var doc_opt = Optional[JsonDocument[Mode.Eager, ImmUntrackedOrigin]](None)
+    var doc_opt = Optional[JsonDocument[Mode.eager, ImmUntrackedOrigin]](None)
     var err_msg = String()
     var is_os_err = False
     var failed = False
@@ -1184,7 +1184,7 @@ def py_parse_file(path_obj: PythonObject) raises -> PythonObject:
                 )
                 var store = _Store(key_index^, arena^, array_slots^)
                 doc_opt = Optional(
-                    JsonDocument[Mode.Eager, ImmUntrackedOrigin](
+                    JsonDocument[Mode.eager, ImmUntrackedOrigin](
                         ImmSpan[Byte, ImmUntrackedOrigin](),
                         nodes^,
                         store^,
@@ -1272,7 +1272,7 @@ def py_query_pointer(
         try:
             var sub: ImmSpan[Byte, ImmUntrackedOrigin]
             if mode_id == 0:
-                var cur = open_cursor[Mode.Strict](bytes)
+                var cur = open_cursor[Mode.strict](bytes)
                 var found = cur.at_pointer(pointer)
                 if not found:
                     err_kind = 3
@@ -1280,7 +1280,7 @@ def py_query_pointer(
                 else:
                     sub = cur.raw_span()
             else:
-                var cur = open_cursor[Mode.Trusted](bytes)
+                var cur = open_cursor[Mode.trusted](bytes)
                 var found = cur.at_pointer(pointer)
                 if not found:
                     err_kind = 3
@@ -1335,11 +1335,11 @@ def py_query_pointer(
     var out: PythonObject
     try:
         if mode_id == 0:
-            out = _node_to_py[Mode.Strict, False, False](
+            out = _node_to_py[Mode.strict, False, False](
                 root_idx, sub_ptr, nodes_ptr, cache, none_py, none_py
             )
         else:
-            out = _node_to_py[Mode.Trusted, False, False](
+            out = _node_to_py[Mode.trusted, False, False](
                 root_idx, sub_ptr, nodes_ptr, cache, none_py, none_py
             )
     except e:

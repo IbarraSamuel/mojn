@@ -12,24 +12,24 @@ struct NodeKind(EnumLike, Equatable, TrivialRegisterPassable):
 
     var _value: UInt8
 
-    comptime Empty = Self(0)
-    comptime Null = Self(1)
-    comptime Boolean = Self(2)
-    comptime Integer = Self(3)
-    comptime Float = Self(4)
-    comptime String = Self(5)
-    comptime Array = Self(6)
-    comptime Object = Self(7)
+    comptime empty = Self(0)
+    comptime null = Self(1)
+    comptime boolean = Self(2)
+    comptime integer = Self(3)
+    comptime float = Self(4)
+    comptime string = Self(5)
+    comptime array = Self(6)
+    comptime object = Self(7)
 
     comptime _enum_case_names = ParameterList.of[
-        "Empty".value,
-        "Null".value,
-        "Boolean".value,
-        "Integer".value,
-        "Float".value,
-        "String".value,
-        "Array".value,
-        "Object".value,
+        "empty".value,
+        "null".value,
+        "boolean".value,
+        "integer".value,
+        "float".value,
+        "string".value,
+        "array".value,
+        "object".value,
     ].values
     comptime _enum_case_types = TypeList.splat[8, Tuple[]].values
 
@@ -58,19 +58,19 @@ struct NodeFlags:
     """Bitmask attributes describing lexical or structural node properties.
 
     Disjoint `NodeKind`s reuse flag bits:
-    - Bit 0: `HAS_ESCAPE` (`String` / key) / `BOOL_TRUE` (`Boolean`)
-    - Bit 1: `IS_UNSIGNED` (`Integer` that exceeds `Int64.MAX` -> stored as `UInt64`)
-    - Bit 5: `SLOTTED` (`Array` with O(1) slot table in `_Store.array_slots`)
-    - Bit 6: `CONTIGUOUS` (`Array` whose children are contiguous indices `[first_child .. first_child + len)`)
-    - Bit 7: `INDEXED` (`Object` promoted into `KeyIndex` for O(1) key lookup)
+    - Bit 0: `has_escape` (`string` / key) / `bool_true` (`boolean`)
+    - Bit 1: `is_unsigned` (`integer` that exceeds `Int64.max` -> stored as `UInt64`)
+    - Bit 5: `slotted` (`array` with O(1) slot table in `_Store.array_slots`)
+    - Bit 6: `contiguous` (`array` whose children are contiguous indices `[first_child .. first_child + len)`)
+    - Bit 7: `indexed` (`object` promoted into `KeyIndex` for O(1) key lookup)
     """
 
-    comptime HAS_ESCAPE: UInt8 = 1 << 0
-    comptime BOOL_TRUE: UInt8 = 1 << 0
-    comptime IS_UNSIGNED: UInt8 = 1 << 1
-    comptime SLOTTED: UInt8 = 1 << 5
-    comptime CONTIGUOUS: UInt8 = 1 << 6
-    comptime INDEXED: UInt8 = 1 << 7
+    comptime has_escape: UInt8 = 1 << 0
+    comptime bool_true: UInt8 = 1 << 0
+    comptime is_unsigned: UInt8 = 1 << 1
+    comptime slotted: UInt8 = 1 << 5
+    comptime contiguous: UInt8 = 1 << 6
+    comptime indexed: UInt8 = 1 << 7
 
 
 struct Node(TrivialRegisterPassable):
@@ -78,7 +78,7 @@ struct Node(TrivialRegisterPassable):
 
     Nodes form an intrusive tree over the tape via `first_child`, `last_child`,
     and `next_sibling`. `key_tag` caches the first unescaped key byte for fast
-    small-object filtering. In `Mode.Eager`, `Integer`/`Float` pack their 64-bit
+    small-object filtering. In `Mode.eager`, `integer`/`float` pack their 64-bit
     decoded payload across `(start, len)` for zero-indirection O(1) loads.
     """
 
@@ -97,7 +97,7 @@ struct Node(TrivialRegisterPassable):
     @inline(.always)
     def __init__(
         out self,
-        kind: NodeKind = .Empty,
+        kind: NodeKind = .empty,
         flags: UInt8 = 0,
         key_flags: UInt8 = 0,
         key_tag: UInt8 = 0,
@@ -123,11 +123,11 @@ struct Node(TrivialRegisterPassable):
 
     @inline(.always)
     def is_object(self) -> Bool:
-        return self.kind == NodeKind.Object
+        return self.kind == NodeKind.object
 
     @inline(.always)
     def is_array(self) -> Bool:
-        return self.kind == NodeKind.Array
+        return self.kind == NodeKind.array
 
     @inline(.always)
     def has_flag(self, flag: UInt8) -> Bool:

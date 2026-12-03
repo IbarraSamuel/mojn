@@ -77,7 +77,7 @@ comptime KindPayload[id: Int, o: ImmOrigin, m: Mode] = TypeList.of[
 
 struct JsonIter[
     origin: ImmOrigin,
-    mode: Mode = .Strict,
+    mode: Mode = .strict,
 ](
     Iterable,
     Iterator,
@@ -139,7 +139,7 @@ struct JsonIter[
 
 struct JsonItemIter[
     origin: ImmOrigin,
-    mode: Mode = .Strict,
+    mode: Mode = .strict,
 ](
     Iterable,
     Iterator,
@@ -182,7 +182,7 @@ struct JsonItemIter[
 
 struct JsonKeyIter[
     origin: ImmOrigin,
-    mode: Mode = .Strict,
+    mode: Mode = .strict,
 ](
     Iterable,
     Iterator,
@@ -224,7 +224,7 @@ struct JsonKeyIter[
 
 struct JsonSpanItemIter[
     origin: ImmOrigin,
-    mode: Mode = .Strict,
+    mode: Mode = .strict,
 ](
     Iterable,
     Iterator,
@@ -273,21 +273,21 @@ struct JsonStrItemIter[origin: ImmOrigin](
     Sized,
     TrivialRegisterPassable,
 ):
-    """Zero-allocation `Mode.Eager` iterator yielding `(StringSpan, Json)` pairs.
+    """Zero-allocation `Mode.eager` iterator yielding `(StringSpan, Json)` pairs.
     """
 
     comptime Element = Tuple[
-        StringSpan[Self.origin], Json[Self.origin, Mode.Eager]
+        StringSpan[Self.origin], Json[Self.origin, Mode.eager]
     ]
     comptime IteratorType[
         iterable_mut: Bool, //, iterable_origin: Origin[mut=iterable_mut]
     ]: Iterator = Self
 
-    var inner: JsonIter[Self.origin, Mode.Eager]
+    var inner: JsonIter[Self.origin, Mode.eager]
 
     @inline(.always)
     def __init__(
-        out self, inner: JsonIter[Self.origin, Mode.Eager]
+        out self, inner: JsonIter[Self.origin, Mode.eager]
     ) __accesses(none Self.origin):
         self.inner = inner
 
@@ -314,7 +314,7 @@ struct JsonStrItemIter[origin: ImmOrigin](
 
 struct Json[
     origin: ImmOrigin,
-    mode: Mode = .Strict,
+    mode: Mode = .strict,
 ](
     Boolable,
     Iterable,
@@ -325,8 +325,8 @@ struct Json[
     """Lightweight 32-byte view over a parsed JSON value on the flat tape.
 
     Offers both ergonomic checked access (`doc["a"][0].take[T]()`, `get`, `in`)
-    and zero-overhead fast casts (`doc["a"][Kind.Integer]`, `doc["s"][Kind.Str]`).
-    Missing lookups propagate safely as `KindTag.Missing`.
+    and zero-overhead fast casts (`doc["a"][Kind.integer]`, `doc["s"][Kind.str]`).
+    Missing lookups propagate safely as `KindTag.missing`.
     """
 
     comptime Element = Self
@@ -376,7 +376,7 @@ struct Json[
 
     @inline(.always)
     def is_null(self) -> Bool:
-        return not self.is_missing() and self._node().kind == NodeKind.Null
+        return not self.is_missing() and self._node().kind == NodeKind.null
 
     @inline(.always)
     def __bool__(self) -> Bool __accesses(none Self.origin):
@@ -385,24 +385,24 @@ struct Json[
     @inline(.always)
     def kind(self) -> KindTag:
         if self.node_idx == NO_NODE:
-            return .Missing
+            return .missing
         match self._node().kind:
-            case .Null:
-                return .Null
-            case .Boolean:
-                return .Boolean
-            case .Integer:
-                return .Integer
-            case .Float:
-                return .Float
-            case .String:
-                return .String
-            case .Array:
-                return .Array
-            case .Object:
-                return .Object
+            case .null:
+                return .null
+            case .boolean:
+                return .boolean
+            case .integer:
+                return .integer
+            case .float:
+                return .float
+            case .string:
+                return .string
+            case .array:
+                return .array
+            case .object:
+                return .object
             case _:
-                return .Missing
+                return .missing
 
     @inline(.always)
     def is_kind[id: Int](self, k: _Kind[id]) -> Bool:
@@ -413,7 +413,7 @@ struct Json[
         if self.node_idx == NO_NODE:
             return 0
         ref n = self._node()
-        if n.kind == NodeKind.Object or n.kind == NodeKind.Array:
+        if n.kind == NodeKind.object or n.kind == NodeKind.array:
             return Int(n.len)
         return 0
 
@@ -423,7 +423,7 @@ struct Json[
     def _find_key_idx(self, key: ImmSpan[Byte, _]) -> UInt32:
         if self.node_idx == NO_NODE:
             return NO_NODE
-        if self._node().kind != NodeKind.Object:
+        if self._node().kind != NodeKind.object:
             return NO_NODE
         return self.store_ptr[].key_index.find_by_bytes(
             self.node_idx, key, self.nodes_ptr, self.doc_ptr
@@ -434,15 +434,15 @@ struct Json[
         if self.node_idx == NO_NODE:
             return NO_NODE
         ref n = self._node()
-        if n.kind != NodeKind.Array:
+        if n.kind != NodeKind.array:
             return NO_NODE
         var count = Int(n.len)
         var i = index + count if index < 0 else index
         if i < 0 or i >= count:
             return NO_NODE
-        if n.has_flag(NodeFlags.CONTIGUOUS):
+        if n.has_flag(NodeFlags.contiguous):
             return n.first_child + UInt32(i)
-        if n.has_flag(NodeFlags.SLOTTED):
+        if n.has_flag(NodeFlags.slotted):
             return self.store_ptr[].array_slots[Int(n.start) + i]
         var curr = n.first_child
         var rem = i
@@ -487,58 +487,58 @@ struct Json[
     def __contains__(self, key: StringSpan) -> Bool:
         return self._find_key_idx(key.as_bytes()) != NO_NODE
 
-    # --- Fast Unchecked Kind Casts (`val[Kind.Integer]`, `val[Kind.Str]`, ...) ---
+    # --- Fast Unchecked Kind Casts (`val[Kind.integer]`, `val[Kind.str]`, ...) ---
 
     @inline(.always)
     def _unchecked_int64(self) -> Int64:
-        if self.node_idx == NO_NODE or self._node().kind != NodeKind.Integer:
-            abort("Json[Kind.Integer]: value is missing or not an integer.")
-        comptime if case .Eager = Self.mode:
+        if self.node_idx == NO_NODE or self._node().kind != NodeKind.integer:
+            abort("Json[Kind.integer]: value is missing or not an integer.")
+        comptime if case .eager = Self.mode:
             return Int64(self._node().unpack_u64())
         return decode_int64_unchecked(self._raw_bytes())
 
     @inline(.always)
     def _unchecked_float64(self) -> Float64:
         if self.node_idx == NO_NODE:
-            abort("Json[Kind.Float]: value is missing.")
+            abort("Json[Kind.float]: value is missing.")
         ref n = self._node()
-        if n.kind == NodeKind.Float:
-            comptime if case .Eager = Self.mode:
+        if n.kind == NodeKind.float:
+            comptime if case .eager = Self.mode:
                 var bits = n.unpack_u64()
                 return Pointer(to=bits).unsafe_bitcast[Float64]()[]
             return decode_float64_unchecked(self._raw_bytes())
-        if n.kind == NodeKind.Integer:
-            comptime if case .Eager = Self.mode:
-                if n.has_flag(NodeFlags.IS_UNSIGNED):
+        if n.kind == NodeKind.integer:
+            comptime if case .eager = Self.mode:
+                if n.has_flag(NodeFlags.is_unsigned):
                     return Float64(n.unpack_u64())
                 return Float64(Int64(n.unpack_u64()))
             return Float64(decode_int64_unchecked(self._raw_bytes()))
-        abort("Json[Kind.Float]: value is not a number.")
+        abort("Json[Kind.float]: value is not a number.")
 
     @inline(.always)
     def _unchecked_bool(self) -> Bool:
-        if self.node_idx == NO_NODE or self._node().kind != NodeKind.Boolean:
-            abort("Json[Kind.Boolean]: value is missing or not a boolean.")
-        return self._node().has_flag(NodeFlags.BOOL_TRUE)
+        if self.node_idx == NO_NODE or self._node().kind != NodeKind.boolean:
+            abort("Json[Kind.boolean]: value is missing or not a boolean.")
+        return self._node().has_flag(NodeFlags.bool_true)
 
     @inline(.always)
     def _unchecked_string(self) -> String:
-        if self.node_idx == NO_NODE or self._node().kind != NodeKind.String:
-            abort("Json[Kind.String]: value is missing or not a string.")
-        comptime if case .Eager = Self.mode:
+        if self.node_idx == NO_NODE or self._node().kind != NodeKind.string:
+            abort("Json[Kind.string]: value is missing or not a string.")
+        comptime if case .eager = Self.mode:
             return String(StringSpan(unsafe_from_utf8=self._raw_bytes()))
         return decode_string_unchecked(self._raw_bytes(), self._node().flags)
 
     @inline(.always)
     def _unchecked_str(self) -> StringSpan[Self.origin]:
-        if self.node_idx == NO_NODE or self._node().kind != NodeKind.String:
-            abort("Json[Kind.Str]: value is missing or not a string.")
-        comptime if case .Eager = Self.mode:
+        if self.node_idx == NO_NODE or self._node().kind != NodeKind.string:
+            abort("Json[Kind.str]: value is missing or not a string.")
+        comptime if case .eager = Self.mode:
             return StringSpan[Self.origin](unsafe_from_utf8=self._raw_bytes())
-        if self._node().has_flag(NodeFlags.HAS_ESCAPE):
+        if self._node().has_flag(NodeFlags.has_escape):
             abort(
-                "Json[Kind.Str]: escaped lazy string cannot be borrowed"
-                " zero-copy; use Mode.Eager or Kind.String."
+                "Json[Kind.str]: escaped lazy string cannot be borrowed"
+                " zero-copy; use Mode.eager or Kind.string."
             )
         return StringSpan[Self.origin](unsafe_from_utf8=self._raw_bytes())
 
@@ -546,15 +546,15 @@ struct Json[
     def __getitem__[
         id: Int
     ](self, k: _Kind[id]) -> KindPayload[id, Self.origin, Self.mode]:
-        """Unchecked fast cast via compile-time `Kind` token (`val[Kind.Integer]`, `val[Kind.Str]`).
+        """Unchecked fast cast via compile-time `Kind` token (`val[Kind.integer]`, `val[Kind.str]`).
         """
         comptime match id:
             case 0:
                 if (
                     self.node_idx == NO_NODE
-                    or self._node().kind != NodeKind.Null
+                    or self._node().kind != NodeKind.null
                 ):
-                    abort("Json[Kind.Null]: value is not null.")
+                    abort("Json[Kind.null]: value is not null.")
                 return rebind_var[KindPayload[id, Self.origin, Self.mode]](None)
             case 1:
                 return rebind_var[KindPayload[id, Self.origin, Self.mode]](
@@ -575,18 +575,18 @@ struct Json[
             case 5:
                 if (
                     self.node_idx == NO_NODE
-                    or self._node().kind != NodeKind.Array
+                    or self._node().kind != NodeKind.array
                 ):
-                    abort("Json[Kind.Array]: value is not an array.")
+                    abort("Json[Kind.array]: value is not an array.")
                 return rebind_var[KindPayload[id, Self.origin, Self.mode]](
                     JsonArray[Self.origin, Self.mode](self)
                 )
             case 6:
                 if (
                     self.node_idx == NO_NODE
-                    or self._node().kind != NodeKind.Object
+                    or self._node().kind != NodeKind.object
                 ):
-                    abort("Json[Kind.Object]: value is not an object.")
+                    abort("Json[Kind.object]: value is not an object.")
                 return rebind_var[KindPayload[id, Self.origin, Self.mode]](
                     JsonObject[Self.origin, Self.mode](self)
                 )
@@ -601,36 +601,36 @@ struct Json[
 
     @inline(.always)
     def string_span(self) -> Optional[StringSpan[Self.origin]]:
-        """Borrow string bytes zero-copy if contiguous (always succeeds for strings in `Mode.Eager`).
+        """Borrow string bytes zero-copy if contiguous (always succeeds for strings in `Mode.eager`).
         """
-        if self.node_idx == NO_NODE or self._node().kind != NodeKind.String:
+        if self.node_idx == NO_NODE or self._node().kind != NodeKind.string:
             return None
-        comptime if case .Eager = Self.mode:
+        comptime if case .eager = Self.mode:
             return StringSpan[Self.origin](unsafe_from_utf8=self._raw_bytes())
-        if self._node().has_flag(NodeFlags.HAS_ESCAPE):
+        if self._node().has_flag(NodeFlags.has_escape):
             return None
         return StringSpan[Self.origin](unsafe_from_utf8=self._raw_bytes())
 
     @inline(.always)
     def as_str(
         self,
-    ) -> StringSpan[Self.origin] where Self.mode == Mode.Eager:
-        """Zero-copy borrowed string span (guaranteed O(1) in `Mode.Eager`)."""
+    ) -> StringSpan[Self.origin] where Self.mode == Mode.eager:
+        """Zero-copy borrowed string span (guaranteed O(1) in `Mode.eager`)."""
         return self._unchecked_str()
 
     def write_string_to(self, mut w: Some[Writer]) raises:
         """Stream decoded string directly to `w` without heap allocation."""
-        if self.node_idx == NO_NODE or self._node().kind != NodeKind.String:
+        if self.node_idx == NO_NODE or self._node().kind != NodeKind.string:
             raise _format_leaf_error[Self.mode](
                 self.doc_ptr,
                 self.nodes_ptr,
                 self.node_idx,
                 "Expected JSON string.",
             )
-        comptime if case .Eager = Self.mode:
+        comptime if case .eager = Self.mode:
             w.write_string(StringSpan(unsafe_from_utf8=self._raw_bytes()))
         else:
-            comptime validate = Self.mode == Mode.Trusted
+            comptime validate = Self.mode == Mode.trusted
             decode_string_to_writer[validate](
                 self._raw_bytes(), self._node().flags, w
             )
@@ -644,13 +644,13 @@ struct Json[
             unsafe_ptr=self.doc_ptr.unsafe_offset(Int(n.key_start)),
             length=Int(n.key_len),
         )
-        comptime if case .Eager = Self.mode:
+        comptime if case .eager = Self.mode:
             return String(StringSpan(unsafe_from_utf8=raw))
         return decode_string_unchecked(raw, n.key_flags)
 
     @inline(.always)
     def key_span(self) -> Optional[StringSpan[Self.origin]]:
-        """Borrow this member's key zero-copy if unescaped (always `Some` in `Mode.Eager`).
+        """Borrow this member's key zero-copy if unescaped (always `Some` in `Mode.eager`).
         """
         if self.node_idx == NO_NODE:
             return None
@@ -659,17 +659,17 @@ struct Json[
             unsafe_ptr=self.doc_ptr.unsafe_offset(Int(n.key_start)),
             length=Int(n.key_len),
         )
-        comptime if case .Eager = Self.mode:
+        comptime if case .eager = Self.mode:
             return StringSpan[Self.origin](unsafe_from_utf8=raw)
-        if (n.key_flags & NodeFlags.HAS_ESCAPE) != 0:
+        if (n.key_flags & NodeFlags.has_escape) != 0:
             return None
         return StringSpan[Self.origin](unsafe_from_utf8=raw)
 
     @inline(.always)
     def key_str(
         self,
-    ) -> StringSpan[Self.origin] where Self.mode == Mode.Eager:
-        """Zero-copy borrowed key span in `Mode.Eager`."""
+    ) -> StringSpan[Self.origin] where Self.mode == Mode.eager:
+        """Zero-copy borrowed key span in `Mode.eager`."""
         ref n = self._node()
         return StringSpan[Self.origin](
             unsafe_from_utf8=ImmSpan[Byte, Self.origin](
@@ -687,7 +687,7 @@ struct Json[
                 self.doc_ptr, self.nodes_ptr, self.store_ptr, NO_NODE, 0
             )
         ref n = self._node()
-        if n.kind != NodeKind.Array and n.kind != NodeKind.Object:
+        if n.kind != NodeKind.array and n.kind != NodeKind.object:
             return JsonIter[Self.origin, Self.mode](
                 self.doc_ptr, self.nodes_ptr, self.store_ptr, NO_NODE, 0
             )
@@ -710,23 +710,23 @@ struct Json[
     @inline(.always)
     def eager_items(
         self,
-    ) -> JsonStrItemIter[Self.origin] where Self.mode == Mode.Eager:
+    ) -> JsonStrItemIter[Self.origin] where Self.mode == Mode.eager:
         return JsonStrItemIter[Self.origin](
-            rebind[JsonIter[Self.origin, Mode.Eager]](self.__iter__())
+            rebind[JsonIter[Self.origin, Mode.eager]](self.__iter__())
         )
 
     # --- Checked Extraction & Compile-Time Reflection (`take[T]()`) ---
 
     def _take_int64(self) raises -> Int64:
-        if self.node_idx == NO_NODE or self._node().kind != NodeKind.Integer:
+        if self.node_idx == NO_NODE or self._node().kind != NodeKind.integer:
             raise _format_leaf_error[Self.mode](
                 self.doc_ptr,
                 self.nodes_ptr,
                 self.node_idx,
                 "Expected JSON integer.",
             )
-        comptime if case .Eager = Self.mode:
-            if self._node().has_flag(NodeFlags.IS_UNSIGNED):
+        comptime if case .eager = Self.mode:
+            if self._node().has_flag(NodeFlags.is_unsigned):
                 raise _format_leaf_error[Self.mode](
                     self.doc_ptr,
                     self.nodes_ptr,
@@ -745,17 +745,17 @@ struct Json[
         return r.unsafe_take_value()
 
     def _take_uint64(self) raises -> UInt64:
-        if self.node_idx == NO_NODE or self._node().kind != NodeKind.Integer:
+        if self.node_idx == NO_NODE or self._node().kind != NodeKind.integer:
             raise _format_leaf_error[Self.mode](
                 self.doc_ptr,
                 self.nodes_ptr,
                 self.node_idx,
                 "Expected JSON integer.",
             )
-        comptime if case .Eager = Self.mode:
+        comptime if case .eager = Self.mode:
             var raw = self._node().unpack_u64()
             if (
-                not self._node().has_flag(NodeFlags.IS_UNSIGNED)
+                not self._node().has_flag(NodeFlags.is_unsigned)
                 and Int64(raw) < 0
             ):
                 raise _format_leaf_error[Self.mode](
@@ -784,8 +784,8 @@ struct Json[
                 "Expected JSON number.",
             )
         ref n = self._node()
-        if n.kind == NodeKind.Float:
-            comptime if case .Eager = Self.mode:
+        if n.kind == NodeKind.float:
+            comptime if case .eager = Self.mode:
                 var bits = n.unpack_u64()
                 return Pointer(to=bits).unsafe_bitcast[Float64]()[]
             var r = decode_float64(self._raw_bytes())
@@ -797,9 +797,9 @@ struct Json[
                     "Invalid JSON float.",
                 )
             return r.unsafe_take_value()
-        if n.kind == NodeKind.Integer:
-            comptime if case .Eager = Self.mode:
-                if n.has_flag(NodeFlags.IS_UNSIGNED):
+        if n.kind == NodeKind.integer:
+            comptime if case .eager = Self.mode:
+                if n.has_flag(NodeFlags.is_unsigned):
                     return Float64(n.unpack_u64())
                 return Float64(Int64(n.unpack_u64()))
             var ri = decode_int64(self._raw_bytes())
@@ -813,16 +813,16 @@ struct Json[
         )
 
     def _take_string(self) raises -> String:
-        if self.node_idx == NO_NODE or self._node().kind != NodeKind.String:
+        if self.node_idx == NO_NODE or self._node().kind != NodeKind.string:
             raise _format_leaf_error[Self.mode](
                 self.doc_ptr,
                 self.nodes_ptr,
                 self.node_idx,
                 "Expected JSON string.",
             )
-        comptime if case .Eager = Self.mode:
+        comptime if case .eager = Self.mode:
             return String(StringSpan(unsafe_from_utf8=self._raw_bytes()))
-        comptime if case .Trusted = Self.mode:
+        comptime if case .trusted = Self.mode:
             var res = decode_string(self._raw_bytes(), self._node().flags)
             if res.is_err():
                 raise _format_leaf_error[Self.mode](
@@ -835,7 +835,7 @@ struct Json[
         return decode_string_unchecked(self._raw_bytes(), self._node().flags)
 
     def _take_struct[T: Movable & Deinitable](self) raises -> T:
-        if self.node_idx == NO_NODE or self._node().kind != NodeKind.Object:
+        if self.node_idx == NO_NODE or self._node().kind != NodeKind.object:
             raise _format_leaf_error[Self.mode](
                 self.doc_ptr,
                 self.nodes_ptr,
@@ -1000,7 +1000,7 @@ struct Json[
             case == Bool:
                 if (
                     self.node_idx == NO_NODE
-                    or self._node().kind != NodeKind.Boolean
+                    or self._node().kind != NodeKind.boolean
                 ):
                     raise _format_leaf_error[Self.mode](
                         self.doc_ptr,
@@ -1008,7 +1008,7 @@ struct Json[
                         self.node_idx,
                         "Expected JSON boolean.",
                     )
-                return rebind_var[T](self._node().has_flag(NodeFlags.BOOL_TRUE))
+                return rebind_var[T](self._node().has_flag(NodeFlags.bool_true))
             case == Int:
                 return rebind_var[T](Int(self._take_int64()))
             case == Int64:
@@ -1117,7 +1117,7 @@ struct Json[
             var some_val = Optional[InnerMD](inner_val^)
             return rebind_var[T](some_val^)
         elif bname == "List":
-            if self.node_idx == NO_NODE or self._node().kind != NodeKind.Array:
+            if self.node_idx == NO_NODE or self._node().kind != NodeKind.array:
                 raise _format_leaf_error[Self.mode](
                     self.doc_ptr,
                     self.nodes_ptr,
@@ -1140,7 +1140,7 @@ struct Json[
                 idx += 1
             return rebind_var[T](out^)
         elif bname == "Array":
-            if self.node_idx == NO_NODE or self._node().kind != NodeKind.Array:
+            if self.node_idx == NO_NODE or self._node().kind != NodeKind.array:
                 raise _format_leaf_error[Self.mode](
                     self.doc_ptr,
                     self.nodes_ptr,
@@ -1181,7 +1181,7 @@ struct Json[
                 raise err^
             return rebind_var[T](storage^.unsafe_assume_init())
         elif bname == "Set":
-            if self.node_idx == NO_NODE or self._node().kind != NodeKind.Array:
+            if self.node_idx == NO_NODE or self._node().kind != NodeKind.array:
                 raise _format_leaf_error[Self.mode](
                     self.doc_ptr,
                     self.nodes_ptr,
@@ -1208,7 +1208,7 @@ struct Json[
                 idx += 1
             return rebind_var[T](out^)
         elif bname == "Dict":
-            if self.node_idx == NO_NODE or self._node().kind != NodeKind.Object:
+            if self.node_idx == NO_NODE or self._node().kind != NodeKind.object:
                 raise _format_leaf_error[Self.mode](
                     self.doc_ptr,
                     self.nodes_ptr,
@@ -1230,7 +1230,7 @@ struct Json[
                     raise _wrap_key_error(err, k)
             return rebind_var[T](out^)
         elif conforms_to(T, __TupleLike):
-            if self.node_idx == NO_NODE or self._node().kind != NodeKind.Array:
+            if self.node_idx == NO_NODE or self._node().kind != NodeKind.array:
                 raise _format_leaf_error[Self.mode](
                     self.doc_ptr,
                     self.nodes_ptr,
@@ -1309,7 +1309,7 @@ struct Json[
             comptime if case .some(tag_key) = tag_opt:
                 if (
                     self.node_idx == NO_NODE
-                    or self._node().kind != NodeKind.Object
+                    or self._node().kind != NodeKind.object
                 ):
                     raise _format_leaf_error[Self.mode](
                         self.doc_ptr,
@@ -1386,7 +1386,7 @@ struct Json[
                         downcast[CaseT, __TupleLike].__element_types,
                     ]()
                     comptime if elem_ts.length == 0:
-                        if self.kind() == KindTag.String:
+                        if self.kind() == KindTag.string:
                             comptime cname = _effective_case_name[E, ci]()
                             if self._take_string() == materialize[cname]():
                                 var empty = Tuple[]()
@@ -1435,9 +1435,9 @@ struct Json[
     def try_take[T: Movable & Deinitable](self) -> Result[T]:
         """Non-raising `take[T]()` returning `Result[T]`."""
         try:
-            return .Ok(self.take[T]())
+            return .ok(self.take[T]())
         except err:
-            return .Err(err^)
+            return .err(err^)
 
     def take[
         *Ts: Movable & Deinitable
@@ -1447,13 +1447,13 @@ struct Json[
 
     def write_to(self, mut w: Some[Writer]):
         """Serialize this JSON view directly to compact RFC 8259 JSON."""
-        comptime is_eager = Self.mode == Mode.Eager
+        comptime is_eager = Self.mode == Mode.eager
         _write_node_as_json[is_eager](
             self.doc_ptr, self.nodes_ptr, self.node_idx, w
         )
 
     def _write_to_hinted(self, mut w: Some[Writer], hint: Int):
-        comptime is_eager = Self.mode == Mode.Eager
+        comptime is_eager = Self.mode == Mode.eager
         _write_node_as_json[is_eager](
             self.doc_ptr, self.nodes_ptr, self.node_idx, w, hint
         )
@@ -1464,7 +1464,7 @@ struct Json[
 
 struct JsonObject[
     origin: ImmOrigin,
-    mode: Mode = .Strict,
+    mode: Mode = .strict,
 ](
     Iterable,
     Sized,
@@ -1517,7 +1517,7 @@ struct JsonObject[
     @inline(.always)
     def eager_items(
         self,
-    ) -> JsonStrItemIter[Self.origin] where Self.mode == Mode.Eager:
+    ) -> JsonStrItemIter[Self.origin] where Self.mode == Mode.eager:
         return self.view.eager_items()
 
     @inline(.always)
@@ -1530,7 +1530,7 @@ struct JsonObject[
 
 struct JsonArray[
     origin: ImmOrigin,
-    mode: Mode = .Strict,
+    mode: Mode = .strict,
 ](
     Iterable,
     Sized,

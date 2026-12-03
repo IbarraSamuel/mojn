@@ -18,8 +18,8 @@ from mojn import (
 )
 
 
-def _load_eager_owned(var raw: String) raises -> JsonDocument[Mode.Eager]:
-    var doc = parse_json[Mode.Eager](raw)
+def _load_eager_owned(var raw: String) raises -> JsonDocument[Mode.eager]:
+    var doc = parse_json[Mode.eager](raw)
     _ = raw^
     return doc^
 
@@ -30,15 +30,15 @@ def test_navigation_and_missing_chains() raises:
 
     assert_true("server" in doc)
     assert_false("missing" in doc)
-    assert_equal(doc["server"]["host"][Kind.Str], "127.0.0.1")
-    assert_equal(doc["server"]["ports"][1][Kind.Integer], 443)
-    assert_equal(doc["server"]["ports"].kind(), KindTag.Array)
-    assert_true(doc["server"].is_kind(Kind.Object))
+    assert_equal(doc["server"]["host"][Kind.str], "127.0.0.1")
+    assert_equal(doc["server"]["ports"][1][Kind.integer], 443)
+    assert_equal(doc["server"]["ports"].kind(), KindTag.array)
+    assert_true(doc["server"].is_kind(Kind.object))
 
     # Missing chain propagation
     assert_true(doc["missing"]["nested"][0]["deep"].is_missing())
     assert_false(Bool(doc["missing"]["nested"]))
-    assert_equal(doc["missing"].kind(), KindTag.Missing)
+    assert_equal(doc["missing"].kind(), KindTag.missing)
 
     # Safe `get`
     if case .some(p) = doc["server"].get("ports"):
@@ -50,24 +50,24 @@ def test_navigation_and_missing_chains() raises:
 
 def test_typed_views_and_iterators() raises:
     var src = '{"a":1,"b":2,"c":3,"arr":[10,20,30]}'
-    var doc = parse_json[Mode.Eager](src)
+    var doc = parse_json[Mode.eager](src)
 
-    var obj = doc[Kind.Object]
-    var arr = doc["arr"][Kind.Array]
+    var obj = doc[Kind.object]
+    var arr = doc["arr"][Kind.array]
     assert_equal(len(obj), 4)
     assert_equal(len(arr), 3)
 
     var arr_sum = 0
     for elem in arr:
-        arr_sum += elem[Kind.Integer]
+        arr_sum += elem[Kind.integer]
     assert_equal(arr_sum, 60)
 
-    # Zero-allocation Mode.Eager item iteration
+    # Zero-allocation Mode.eager item iteration
     var key_count = 0
     for k, v in obj.eager_items():
         key_count += 1
         if k == "b":
-            assert_equal(v[Kind.Integer], 2)
+            assert_equal(v[Kind.integer], 2)
     assert_equal(key_count, 4)
 
     # Streaming string directly to a Writer
@@ -82,16 +82,16 @@ def test_eager_outlives_source_buffer() raises:
         String('{"greeting":"hello\\nworld","items":[1,2,3]}')
     )
     assert_equal(owned["greeting"].as_str(), "hello\nworld")
-    assert_equal(owned["items"][2][Kind.Integer], 3)
+    assert_equal(owned["items"][2][Kind.integer], 3)
     assert_equal(String(owned), '{"greeting":"hello\\nworld","items":[1,2,3]}')
 
 
 def test_comptime_parsing() raises:
     comptime EMBEDDED = '{"service":"mojn","workers":8}'
-    comptime PARSED = try_parse_json[Mode.Eager](EMBEDDED)
+    comptime PARSED = try_parse_json[Mode.eager](EMBEDDED)
     var doc = materialize[PARSED]().take()
     assert_equal(doc["service"].as_str(), "mojn")
-    assert_equal(doc["workers"][Kind.Integer], 8)
+    assert_equal(doc["workers"][Kind.integer], 8)
 
 
 def test_mmap_parse_json_file() raises:
@@ -100,12 +100,12 @@ def test_mmap_parse_json_file() raises:
         f.write('{"name":"optic","counts":[5,10,15]}')
 
     var f_strict = parse_json_file(tmp_path)
-    assert_equal(f_strict["name"][Kind.Str], "optic")
-    assert_equal(f_strict["counts"][2][Kind.Integer], 15)
+    assert_equal(f_strict["name"][Kind.str], "optic")
+    assert_equal(f_strict["counts"][2][Kind.integer], 15)
 
-    var f_eager = parse_json_file[Mode.Eager](tmp_path)
+    var f_eager = parse_json_file[Mode.eager](tmp_path)
     assert_equal(f_eager["name"].as_str(), "optic")
-    assert_equal(f_eager["counts"][1][Kind.Integer], 10)
+    assert_equal(f_eager["counts"][1][Kind.integer], 10)
 
 
 def main() raises:

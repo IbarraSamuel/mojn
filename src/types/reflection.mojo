@@ -219,7 +219,7 @@ def _compute_node_line_col(
         return (0, 0)
     ref n = nodes_ptr[unsafe_offset=Int(node_idx)]
     var byte_offset = Int(n.start)
-    if n.kind == NodeKind.String and byte_offset > 0:
+    if n.kind == NodeKind.string and byte_offset > 0:
         byte_offset -= 1
     var line = 1
     var line_start = 0
@@ -239,7 +239,7 @@ def _format_leaf_error[
     node_idx: UInt32,
     msg: StringSpan,
 ) -> Error:
-    comptime if case .Eager = mode:
+    comptime if case .eager = mode:
         return Error(t"{_JSON_ERR_PREFIX}$: {msg}")
     else:
         var line, col = _compute_node_line_col(doc_ptr, nodes_ptr, node_idx)
