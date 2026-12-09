@@ -28,15 +28,16 @@ jobs:
           import tomllib
           from pathlib import Path
 
-          data = tomllib.loads(Path("pyproject.toml").read_text(encoding="utf-8"))
+          pyproject = tomllib.loads(Path("pyproject.toml").read_text(encoding="utf-8"))
+          pixi = tomllib.loads(Path("pixi.toml").read_text(encoding="utf-8"))
           versions = {
-              "project.version": data["project"]["version"],
-              "tool.pixi.workspace.version": data["tool"]["pixi"]["workspace"]["version"],
-              "tool.pixi.package.version": data["tool"]["pixi"]["package"]["version"],
+              "pyproject.project.version": pyproject["project"]["version"],
+              "pixi.workspace.version": pixi["workspace"]["version"],
+              "pixi.package.version": pixi["package"]["version"],
           }
           if len(set(versions.values())) != 1:
               raise SystemExit(
-                  f"Version mismatch inside pyproject.toml: {versions}"
+                  f"Version mismatch across pyproject.toml and pixi.toml: {versions}"
               )
 
           ref = os.environ.get("GITHUB_REF", "")
@@ -46,11 +47,11 @@ jobs:
               mismatches = {k: v for k, v in versions.items() if v != expected}
               if mismatches:
                   raise SystemExit(
-                      f"Tag {tag!r} (expected {expected!r}) does not match pyproject.toml: {mismatches}"
+                      f"Tag {tag!r} (expected {expected!r}) does not match manifests: {mismatches}"
                   )
               print(f"All versions match tag {tag}: {expected}")
           else:
-              print(f"All pyproject.toml versions match: {versions['project.version']}")
+              print(f"All manifest versions match: {versions['pyproject.project.version']}")
           PY
 
   build-sdist:
@@ -100,7 +101,7 @@ jobs:
             --extra-index-url https://whl.modular.com/nightly/simple/ \
             --index-strategy unsafe-best-match \
             --prerelease=allow \
-            "hatchling>=1.26" packaging "mojo-compiler==1.3.0.dev2026120205"
+            "hatchling>=1.26" packaging "mojo-compiler==1.3.0.dev2026120805"
 
       - name: Build wheel
         run: |
@@ -169,7 +170,7 @@ jobs:
             --extra-index-url https://whl.modular.com/nightly/simple/ \
             --index-strategy unsafe-best-match \
             --prerelease=allow \
-            "hatchling>=1.26" packaging "mojo-compiler==1.3.0.dev2026120205"
+            "hatchling>=1.26" packaging "mojo-compiler==1.3.0.dev2026120805"
 
       - name: Build wheel
         run: |

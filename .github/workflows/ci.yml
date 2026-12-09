@@ -20,17 +20,30 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, macos-15]
+        os: [ubuntu-24.04, ubuntu-24.04-arm, macos-15]
     steps:
       - uses: actions/checkout@v4
+
+      - name: Ensure clang is available (Linux)
+        if: runner.os == 'Linux'
+        run: command -v clang >/dev/null 2>&1 || (sudo apt-get update && sudo apt-get install -y --no-install-recommends clang)
 
       - uses: prefix-dev/setup-pixi@v0.9.4
         with:
           pixi-version: latest
           cache: true
 
-      - name: Run Mojo test suite
-        run: pixi run tests
+      - name: Run Mojo tests, alloc_spy, mojoc consumer, and compat audit
+        run: pixi run test-all
+
+      - name: Run ASan/LSan suite
+        run: pixi run test-asan
+
+      - name: Run TSan multi-threaded suite
+        run: pixi run test-tsan
+
+      - name: Verify pixi-build-mojo packaging and clean consumer install
+        run: pixi run test-pixi-build
 
   python-tests:
     name: Python tests (${{ matrix.os }}, py${{ matrix.python-version }})
@@ -55,7 +68,7 @@ jobs:
             --extra-index-url https://whl.modular.com/nightly/simple/ \
             --index-strategy unsafe-best-match \
             --prerelease=allow \
-            "hatchling>=1.26" packaging "mojo-compiler==1.3.0.dev2026120205"
+            "hatchling>=1.26" packaging "mojo-compiler==1.3.0.dev2026120805"
 
       - name: Build wheel
         run: |

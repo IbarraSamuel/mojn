@@ -2,11 +2,11 @@
 
 Fast, RFC 8259 compliant flat-tape JSON parser, zero-copy views, and compile-time reflection serde library for Mojo.
 
-- **RFC 8259 & RFC 3629 UTF-8 compliant** with 64-byte SIMD Stage-1 indexing, fused Keiser-Lemire UTF-8 validation, and `line:col` diagnostics
-- **Zero-copy views, On-Demand cursor & RFC 6901 JSON Pointer** (`open_cursor`, `CursorParser`, `query_pointer`, plus reusable `JsonParser` and 64B-padded `PaddedJson`)
-- **Zero-boilerplate bidirectional serde** via Mojo compile-time reflection and `@__annotation(json_attr....)`
-- **Zero-tape direct streaming deserializer** (`from_json[T]`) straight into `MaybeUninit[T]` with borrowed `StringSpan` fields and compile-time key matching
-- **Memory-mapped files & `comptime` parsing** out of the box
+- **RFC 8259 & RFC 3629 UTF-8 compliant** with 64-byte SIMD Stage-1 indexing, fused Keiser-Lemire UTF-8 validation (with automatic scalar fallback on non-AVX2 targets), seeded WyHash + cold-path SipHash-1-3 HashDoS defense, `ParseLimits` runtime bounds, and cold-path `line:col` diagnostics
+- **Zero-copy views, On-Demand cursor & RFC 6901 JSON Pointer** (`open_cursor`, `CursorParser`, `query_pointer`, non-trapping `as_*`/`try_as_*` accessors, plus reusable `JsonParser` and 64B-padded `PaddedJson`)
+- **Zero-boilerplate bidirectional serde & custom codecs** via Mojo compile-time reflection, `@__annotation(json_attr....)`, `ByteBufferSink` (`__extension String`), and `JsonSerializable`/`JsonDeserializable`
+- **Zero-tape direct streaming deserializer** (`from_json[T]`) straight into `MaybeUninit[T]` with borrowed `StringSpan` fields, O(1)-stack iterative `skip_value`, and compile-time key matching
+- **Memory-mapped files & `comptime` parsing** out of the box (blocking POSIX file I/O documented for CLI/batch workloads)
 
 ---
 
@@ -75,36 +75,21 @@ Fast, RFC 8259 compliant flat-tape JSON parser, zero-copy views, and compile-tim
 ### Requirements
 
 - [Pixi](https://pixi.sh) package manager
-- Mojo `1.3.0.dev2026120205` (pinned via the `https://prefix.dev/max-nightly` channel; nightly updates are explicit)
-- Supported platforms: `linux-64` and `osx-arm64` (Apple Silicon)
+- Mojo `1.3.0.dev2026120805` (pinned via the `https://conda.modular.com/max-nightly/` channel; nightly updates are explicit)
+- Supported platforms: `osx-arm64` (Apple Silicon), `linux-64`, and `linux-aarch64`
 
 ### Option 1: Pixi Git Dependency (Recommended)
 
-`mojn` is configured with `pixi-build-mojo` and can be added directly from GitHub in your project's `pixi.toml`:
+`mojn` provides a clean Mojo-only `pixi.toml` using `pixi-build-mojo` (`>=0.2.10,<1`, `--Werror`) with zero Python runtime dependencies and can be added directly from GitHub in your project's `pixi.toml`:
 
 ```toml
 [workspace]
-channels = ["https://prefix.dev/max-nightly", "https://prefix.dev/conda-forge"]
-platforms = ["osx-arm64", "linux-64"]
+channels = ["https://conda.modular.com/max-nightly/", "conda-forge"]
+platforms = ["osx-arm64", "linux-64", "linux-aarch64"]
 preview = ["pixi-build"]
-channel-priority = "disabled"
 
 [dependencies]
-mojo = "==1.3.0.dev2026120205"
-mojn = { git = "https://github.com/IbarraSamuel/mojn.git", branch = "main" }
-```
-
-Or in `pyproject.toml`:
-
-```toml
-[tool.pixi.workspace]
-channels = ["https://prefix.dev/max-nightly", "https://prefix.dev/conda-forge"]
-platforms = ["osx-arm64", "linux-64"]
-preview = ["pixi-build"]
-channel-priority = "disabled"
-
-[tool.pixi.dependencies]
-mojo = "==1.3.0.dev2026120205"
+mojo = "==1.3.0.dev2026120805"
 mojn = { git = "https://github.com/IbarraSamuel/mojn.git", branch = "main" }
 ```
 
@@ -580,7 +565,7 @@ pixi run test-python
 
 ### Installation
 
-While `mojn` pins Mojo nightly (`1.3.0.dev2026120205`), installing the Python package pulls **`mojo-compiler`** from Modular's nightly wheel index:
+While `mojn` pins Mojo nightly (`1.3.0.dev2026120805`), installing the Python package pulls **`mojo-compiler`** from Modular's nightly wheel index:
 
 ```bash
 # Install from PyPI with pip
