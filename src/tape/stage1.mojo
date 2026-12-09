@@ -19,15 +19,16 @@ from std.memory import ImmPointer, MutPointer, bitcast, pack_bits, unsafe_memcpy
 from std.sys.info import CompilationTarget
 from std.sys.intrinsics import llvm_intrinsic
 
-from .lexer import _utf8_check_chunk16, _utf8_step16
+from .._compat import dynamic_shuffle_16, has_cpu_feature
+from .lexer import _is_valid_utf8_scalar, _utf8_check_chunk16, _utf8_step16
 
 comptime _U8x16 = SIMD[.uint8, 16]
 comptime _B16 = SIMD[.bool, 16]
 comptime _NEON = CompilationTarget.has_neon()
 comptime _AVX2 = CompilationTarget.has_avx2()
 comptime _HAS_BYTE_SHUFFLE = _NEON or _AVX2
-comptime _PMULL = _NEON and CompilationTarget._has_feature["aes"]()
-comptime _PCLMUL = _AVX2 and CompilationTarget._has_feature["pclmul"]()
+comptime _PMULL = _NEON and has_cpu_feature["aes"]()
+comptime _PCLMUL = _AVX2 and has_cpu_feature["pclmul"]()
 
 # Combined nibble LUTs classifying structural operators (bits 0..2 = 0x07)
 # and RFC 8259 whitespace (bits 3..4 = 0x18) in a single lookup:
@@ -138,9 +139,9 @@ def _escape_mask(
 def _classify_16(c: _U8x16) -> _U8x16:
     comptime if _HAS_BYTE_SHUFFLE:
         if not __is_run_in_comptime_interpreter:
-            return _CLASS_LO._dynamic_shuffle(
-                c & _U8x16(0x0F)
-            ) & _CLASS_HI._dynamic_shuffle(c >> 4)
+            return dynamic_shuffle_16(
+                _CLASS_LO, c & _U8x16(0x0F)
+            ) & dynamic_shuffle_16(_CLASS_HI, c >> 4)
     var op = (
         c.eq(Byte(ord(",")))
         | c.eq(Byte(ord(":")))
@@ -220,7 +221,9 @@ struct Stage1Meta(TrivialRegisterPassable):
     var has_non_ascii: Bool
     var utf8_valid: Bool
     var has_string_ctrl: Bool
+    var string_ctrl_offset: Int
     var unclosed_string: Bool
+    var token_limit_exceeded: Bool
 
 
 struct Stage1Index(Movable):
@@ -232,7 +235,9 @@ struct Stage1Index(Movable):
     var has_non_ascii: Bool
     var utf8_valid: Bool
     var has_string_ctrl: Bool
+    var string_ctrl_offset: Int
     var unclosed_string: Bool
+    var token_limit_exceeded: Bool
 
     def __init__(
         out self,
@@ -246,10 +251,35 @@ struct Stage1Index(Movable):
         self.has_non_ascii = meta.has_non_ascii
         self.utf8_valid = meta.utf8_valid
         self.has_string_ctrl = meta.has_string_ctrl
+        self.string_ctrl_offset = meta.string_ctrl_offset
         self.unclosed_string = meta.unclosed_string
+        self.token_limit_exceeded = meta.token_limit_exceeded
 
     def into_parts(deinit self) -> Tuple[List[UInt32], List[UInt32]]:
         return (self.positions^, self.backslashes^)
+
+
+@inline(.never)
+def _grow_positions_buf(
+    mut positions: List[UInt32],
+    min_needed: Int,
+    max_cap: Int,
+) -> Tuple[MutPointer[UInt32, MutUntrackedOrigin], Int]:
+    """Cold helper growing the Stage-1 `positions` buffer and returning a fresh `(ptr, cap)`.
+    """
+    var cur_cap = positions.capacity()
+    var next_cap = max(cur_cap * 2, min_needed)
+    if next_cap > max_cap:
+        next_cap = max_cap
+    if next_cap < min_needed:
+        next_cap = min_needed
+    positions.reserve(next_cap)
+    var actual_cap = positions.capacity()
+    positions.resize(unsafe_uninit_length=actual_cap)
+    return (
+        positions.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin](),
+        actual_cap,
+    )
 
 
 def build_stage1_into[
@@ -258,37 +288,59 @@ def build_stage1_into[
     count_string_bytes: Bool = False,
     validate_utf8: Bool = False,
     padded: Bool = False,
+    force_scalar_utf8: Bool = False,
 ](
     ptr: ImmPointer[Byte, _],
     n: Int,
     mut positions: List[UInt32],
     mut backslashes: List[UInt32],
+    max_tokens: Int = 0,
 ) -> Stage1Meta:
     """Index all JSON structural tokens in 64B SIMD blocks into reusable `positions` / `backslashes`.
 
-    When `validate_utf8=True` (and byte-shuffle SIMD is available at runtime),
-    runs Keiser-Lemire UTF-8 validation inline inside the same 64B loop (zero
-    second memory pass, zero overhead on pure-ASCII chunks).
-    When `padded=True`, assumes `ptr` has at least `STAGE1_PADDING` (64) readable
-    bytes past `n`, eliminating the final stack tail copy.
+    Allocates `positions` dynamically starting at `n // 4 + 80` and grows on
+    demand (refreshing `pos_ptr` before `_scatter_bits`), avoiding upfront 4x
+    memory amplification on typical JSON. When `max_tokens > 0`, fails fast
+    inside Stage 1 once structural tokens exceed `max_tokens`.
+
+    When `validate_utf8=True`, runs Keiser-Lemire UTF-8 validation inline on
+    NEON/AVX2 targets and automatically falls back to `_is_valid_utf8_scalar`
+    from the first non-ASCII byte on non-AVX2 x86_64 or comptime targets
+    (zero extra pass on pure-ASCII payloads).
     """
-    var needed = n + _STAGE1_SLACK
-    if positions.capacity() < needed:
-        positions.reserve(needed)
-    positions.resize(unsafe_uninit_length=needed)
+    comptime _USE_SIMD_UTF8 = (
+        validate_utf8 and _HAS_BYTE_SHUFFLE and not force_scalar_utf8
+    )
+
+    var max_pos_cap = n + _STAGE1_SLACK
+    if max_tokens > 0:
+        var tok_cap = max_tokens + 64 + _STAGE1_SLACK
+        if max_pos_cap > tok_cap:
+            max_pos_cap = tok_cap
+    var init_cap = max(80, n // 4 + 80)
+    if init_cap > max_pos_cap:
+        init_cap = max_pos_cap
+    if positions.capacity() < init_cap:
+        positions.reserve(init_cap)
+    var pos_cap = positions.capacity()
+    positions.resize(unsafe_uninit_length=pos_cap)
     backslashes.clear()
 
-    var pos_ptr = positions.unsafe_ptr()
+    var pos_ptr = positions.unsafe_ptr().unsafe_origin_cast[
+        MutUntrackedOrigin
+    ]()
     var pos_count = 0
 
     var prev_esc_carry: UInt64 = 0
     var prev_in_string: UInt64 = 0
     var prev_scalar_carry: UInt64 = 0
     var string_ctrl_err: UInt64 = 0
+    var first_string_ctrl: Int = -1
     var non_ascii_acc = _U8x16(0)
+    var first_non_ascii: Int = -1
     var string_bytes = 0
 
-    # Fused Keiser-Lemire SIMD UTF-8 state (active when validate_utf8=True).
+    # Fused Keiser-Lemire SIMD UTF-8 state (active when _USE_SIMD_UTF8=True).
     var utf8_err = _U8x16(0)
     var utf8_prev = _U8x16(0)
     var utf8_prev_inc = _U8x16(0)
@@ -300,7 +352,7 @@ def build_stage1_into[
         var c2 = ptr.unsafe_load[width=16](offset + 32)
         var c3 = ptr.unsafe_load[width=16](offset + 48)
 
-        comptime if validate_utf8 and _HAS_BYTE_SHUFFLE:
+        comptime if _USE_SIMD_UTF8:
             if not __is_run_in_comptime_interpreter:
                 var hi_or = c0 | c1 | c2 | c3
                 if (hi_or & _U8x16(0x80)).reduce_or() == 0:
@@ -314,9 +366,17 @@ def build_stage1_into[
                     _utf8_step16(c2, utf8_prev, utf8_prev_inc, utf8_err)
                     _utf8_step16(c3, utf8_prev, utf8_prev_inc, utf8_err)
             else:
-                non_ascii_acc |= c0 | c1 | c2 | c3
-        elif check_ctrl:
-            non_ascii_acc |= c0 | c1 | c2 | c3
+                var hi_or = c0 | c1 | c2 | c3
+                if (hi_or & _U8x16(0x80)).reduce_or() != 0:
+                    if first_non_ascii < 0:
+                        first_non_ascii = offset
+                    non_ascii_acc |= hi_or
+        elif validate_utf8 or check_ctrl:
+            var hi_or = c0 | c1 | c2 | c3
+            if (hi_or & _U8x16(0x80)).reduce_or() != 0:
+                if first_non_ascii < 0:
+                    first_non_ascii = offset
+                non_ascii_acc |= hi_or
 
         var cl0 = _classify_16(c0)
         var cl1 = _classify_16(c1)
@@ -367,7 +427,12 @@ def build_stage1_into[
                         c2.lt(Byte(0x20)),
                         c3.lt(Byte(0x20)),
                     )
-                    string_ctrl_err |= ctrl & in_string
+                    var ctrl_in_str = ctrl & in_string
+                    if ctrl_in_str != 0 and first_string_ctrl < 0:
+                        first_string_ctrl = offset + Int(
+                            count_trailing_zeros(ctrl_in_str)
+                        )
+                    string_ctrl_err |= ctrl_in_str
 
         comptime if track_backslashes:
             var str_bs = bs & in_string
@@ -380,7 +445,22 @@ def build_stage1_into[
         prev_scalar_carry = (scalar >> 63) & 1
 
         var structurals = structural_ops | scalar_start
+        if pos_count + 64 + _STAGE1_SLACK > pos_cap:
+            pos_ptr, pos_cap = _grow_positions_buf(
+                positions, pos_count + 64 + _STAGE1_SLACK, max_pos_cap
+            )
         _scatter_bits(structurals, UInt32(offset), pos_ptr, pos_count)
+        if max_tokens > 0 and pos_count > max_tokens:
+            positions.resize(unsafe_uninit_length=pos_count)
+            return Stage1Meta(
+                string_bytes,
+                False,
+                True,
+                False,
+                0,
+                False,
+                True,
+            )
         offset += 64
 
     # Final partial tail (< 64 bytes).
@@ -404,7 +484,7 @@ def build_stage1_into[
             c2 = tptr.unsafe_load[width=16](32)
             c3 = tptr.unsafe_load[width=16](48)
 
-        comptime if validate_utf8 and _HAS_BYTE_SHUFFLE:
+        comptime if _USE_SIMD_UTF8:
             if not __is_run_in_comptime_interpreter:
                 # Validate valid bytes `[0..rem)` in 16B steps; padded bytes are zero (ASCII).
                 if rem > 0:
@@ -432,9 +512,17 @@ def build_stage1_into[
                     else:
                         utf8_err |= utf8_prev_inc
             else:
-                non_ascii_acc |= c0 | c1 | c2 | c3
-        elif check_ctrl:
-            non_ascii_acc |= c0 | c1 | c2 | c3
+                var hi_or = c0 | c1 | c2 | c3
+                if (hi_or & _U8x16(0x80)).reduce_or() != 0:
+                    if first_non_ascii < 0:
+                        first_non_ascii = offset
+                    non_ascii_acc |= hi_or
+        elif validate_utf8 or check_ctrl:
+            var hi_or = c0 | c1 | c2 | c3
+            if (hi_or & _U8x16(0x80)).reduce_or() != 0:
+                if first_non_ascii < 0:
+                    first_non_ascii = offset
+                non_ascii_acc |= hi_or
 
         var cl0 = _classify_16(c0)
         var cl1 = _classify_16(c1)
@@ -499,7 +587,12 @@ def build_stage1_into[
                 )
                 & valid_mask
             )
-            string_ctrl_err |= ctrl & in_string
+            var ctrl_in_str = ctrl & in_string
+            if ctrl_in_str != 0 and first_string_ctrl < 0:
+                first_string_ctrl = offset + Int(
+                    count_trailing_zeros(ctrl_in_str)
+                )
+            string_ctrl_err |= ctrl_in_str
 
         comptime if track_backslashes:
             var str_bs = bs & in_string
@@ -511,24 +604,54 @@ def build_stage1_into[
         var scalar_start = scalar & ~((scalar << 1) | prev_scalar_carry)
 
         var structurals = structural_ops | scalar_start
+        if pos_count + 64 + _STAGE1_SLACK > pos_cap:
+            pos_ptr, _ = _grow_positions_buf(
+                positions, pos_count + 64 + _STAGE1_SLACK, max_pos_cap
+            )
         _scatter_bits(structurals, UInt32(offset), pos_ptr, pos_count)
+        if max_tokens > 0 and pos_count > max_tokens:
+            positions.resize(unsafe_uninit_length=pos_count)
+            return Stage1Meta(
+                string_bytes,
+                False,
+                True,
+                False,
+                0,
+                False,
+                True,
+            )
     else:
-        comptime if validate_utf8 and _HAS_BYTE_SHUFFLE:
+        comptime if _USE_SIMD_UTF8:
             if not __is_run_in_comptime_interpreter:
                 utf8_err |= utf8_prev_inc
 
     positions.resize(unsafe_uninit_length=pos_count)
     var has_non_ascii = (non_ascii_acc & _U8x16(0x80)).reduce_or() != 0
     var utf8_ok = True
-    comptime if validate_utf8 and _HAS_BYTE_SHUFFLE:
+    comptime if _USE_SIMD_UTF8:
         if not __is_run_in_comptime_interpreter:
             utf8_ok = utf8_err.reduce_or() == 0
+        elif has_non_ascii:
+            var start_off = first_non_ascii if first_non_ascii >= 0 else 0
+            utf8_ok = _is_valid_utf8_scalar(
+                ptr.unsafe_offset(start_off), n - start_off
+            )
+    elif validate_utf8:
+        if has_non_ascii:
+            var start_off = first_non_ascii if first_non_ascii >= 0 else 0
+            utf8_ok = _is_valid_utf8_scalar(
+                ptr.unsafe_offset(start_off), n - start_off
+            )
+
+    var ctrl_off = first_string_ctrl if first_string_ctrl >= 0 else 0
     return Stage1Meta(
         string_bytes,
         has_non_ascii,
         utf8_ok,
         string_ctrl_err != 0,
+        ctrl_off,
         prev_in_string != 0,
+        False,
     )
 
 
@@ -538,9 +661,18 @@ def build_stage1_index[
     count_string_bytes: Bool = False,
     validate_utf8: Bool = False,
     padded: Bool = False,
-](ptr: ImmPointer[Byte, _], n: Int) -> Stage1Index:
+    force_scalar_utf8: Bool = False,
+](ptr: ImmPointer[Byte, _], n: Int, max_tokens: Int = 0) -> Stage1Index:
     """Allocate and build a `Stage1Index` in 64B SIMD blocks."""
-    var positions = List[UInt32](capacity=n + _STAGE1_SLACK)
+    var max_pos_cap = n + _STAGE1_SLACK
+    if max_tokens > 0:
+        var tok_cap = max_tokens + 64 + _STAGE1_SLACK
+        if max_pos_cap > tok_cap:
+            max_pos_cap = tok_cap
+    var init_cap = max(80, n // 4 + 80)
+    if init_cap > max_pos_cap:
+        init_cap = max_pos_cap
+    var positions = List[UInt32](capacity=init_cap)
     var backslashes = List[UInt32]()
     var meta = build_stage1_into[
         check_ctrl=check_ctrl,
@@ -548,5 +680,6 @@ def build_stage1_index[
         count_string_bytes=count_string_bytes,
         validate_utf8=validate_utf8,
         padded=padded,
-    ](ptr, n, positions, backslashes)
+        force_scalar_utf8=force_scalar_utf8,
+    ](ptr, n, positions, backslashes, max_tokens=max_tokens)
     return Stage1Index(positions^, backslashes^, meta)

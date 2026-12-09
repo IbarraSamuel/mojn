@@ -9,6 +9,7 @@ from std.collections import ImmSpan, List, Span
 from std.memory import ImmPointer, MutPointer, Pointer, bitcast, unsafe_memcpy
 
 from ..error import JsonError, JsonErrorKind
+from ..limits import DEFAULT_MAX_DEPTH, ParseLimits
 from ..result import Result
 from .decode import (
     decode_int64,
@@ -28,7 +29,7 @@ from .lexer import (
 from .node import KeySeg, NO_NODE, Node, NodeFlags, NodeKind
 from .stage1 import build_stage1_into
 
-comptime MAX_JSON_DEPTH: Int = 512
+comptime MAX_JSON_DEPTH: Int = DEFAULT_MAX_DEPTH
 comptime _ARRAY_SLOT_THRESHOLD: Int = 8
 
 
@@ -121,6 +122,53 @@ def _link_child(
         n_ptr[unsafe_offset=Int(prev)].next_sibling = child_idx
         pnode.last_child = child_idx
         pnode.len += 1
+
+
+@inline(.always)
+def _index_and_link_child[
+    eager: Bool,
+    index_keys: Bool,
+](
+    mut nodes: List[Node],
+    mut stack: List[_Frame],
+    mut key_index: KeyIndex,
+    pending_key: KeySeg,
+    node_idx: UInt32,
+    data: ImmSpan[Byte, _],
+    arena_ptr: MutPointer[Byte, _],
+    arena_len: Int,
+    mut esc_scratch: String,
+) -> Bool:
+    """Index an object child (checking HashDoS collision cap) and link to parent.
+    """
+    if len(stack) > 0:
+        ref top = stack[len(stack) - 1]
+        comptime if index_keys:
+            if top.is_object:
+                var ok: Bool
+                comptime if eager:
+                    var key_buf = Span(unsafe_ptr=arena_ptr, length=arena_len)
+                    ok = key_index.index_child(
+                        top.node_idx,
+                        pending_key,
+                        node_idx,
+                        nodes,
+                        key_buf,
+                        esc_scratch,
+                    )
+                else:
+                    ok = key_index.index_child(
+                        top.node_idx,
+                        pending_key,
+                        node_idx,
+                        nodes,
+                        data,
+                        esc_scratch,
+                    )
+                if not ok:
+                    return False
+        _link_child(nodes, top.node_idx, node_idx, top.contiguous)
+    return True
 
 
 @inline(.never)
@@ -408,11 +456,22 @@ def _parse_tape_indexed[
     data: ImmSpan[Byte, _],
     mut positions: List[UInt32],
     mut backslashes: List[UInt32],
+    limits: ParseLimits = ParseLimits(),
 ) -> Result[_ParsedTape]:
     """Stage-1 SIMD structural index + zero-whitespace Stage-2 flat-tape builder.
     """
     var n = len(data)
+    var max_bytes = limits.effective_max_bytes()
+    if n > max_bytes:
+        return .err(
+            JsonError.limit_exceeded(
+                t"JSON input size {n} exceeds limit of {max_bytes} bytes."
+            )
+        )
     var ptr = data.unsafe_ptr()
+    var max_depth = limits.effective_max_depth()
+    var max_nodes = limits.max_nodes
+    var max_tokens = limits.effective_stage1_max_tokens()
 
     var meta = build_stage1_into[
         check_ctrl=strict,
@@ -420,14 +479,23 @@ def _parse_tape_indexed[
         count_string_bytes=eager,
         validate_utf8=strict,
         padded=padded,
-    ](ptr, n, positions, backslashes)
+    ](ptr, n, positions, backslashes, max_tokens=max_tokens)
+    if meta.token_limit_exceeded:
+        return .err(
+            JsonError.limit_exceeded(
+                t"JSON structural token limit exceeded for"
+                t" max_nodes={max_nodes}."
+            )
+        )
     if meta.unclosed_string:
         return .err(_make_parse_error(data, n, "Unterminated JSON string."))
     comptime if strict:
         if meta.has_string_ctrl:
             return .err(
                 _make_parse_error(
-                    data, 0, "Unescaped control character in JSON string."
+                    data,
+                    meta.string_ctrl_offset,
+                    "Unescaped control character in JSON string.",
                 )
             )
         if not meta.utf8_valid:
@@ -447,10 +515,12 @@ def _parse_tape_indexed[
     var bs_cursor = 0
 
     # Proven upper bound: any JSON value with T tokens has <= (T + 1) // 2 nodes,
-    # plus at most MAX_JSON_DEPTH unclosed containers before depth error.
+    # plus at most max_depth unclosed containers before depth error.
     var est_nodes = max(16, min(n // 12, (n_toks + 1) // 2 + 1))
+    if max_nodes > 0 and est_nodes > max_nodes:
+        est_nodes = max_nodes
     var nodes = List[Node](capacity=est_nodes)
-    var key_index = KeyIndex()
+    var key_index = KeyIndex(limits.hash_seed)
     var array_slots = List[UInt32]()
     var stack = List[_Frame](capacity=32)
     var esc_scratch = String()
@@ -467,6 +537,15 @@ def _parse_tape_indexed[
 
     while True:
         var pos = Int(pos_ptr[unsafe_offset=ti])
+        if max_nodes > 0 and len(nodes) >= max_nodes:
+            return .err(
+                _make_parse_error(
+                    data,
+                    pos,
+                    "Maximum JSON node limit exceeded.",
+                    .limit_exceeded,
+                )
+            )
         var b = ptr[unsafe_offset=pos]
         var node_idx = UInt32(len(nodes))
 
@@ -480,7 +559,7 @@ def _parse_tape_indexed[
         var opened_container = False
 
         if b == Byte(ord("{")):
-            if len(stack) >= MAX_JSON_DEPTH:
+            if len(stack) >= max_depth:
                 return .err(
                     _make_parse_error(
                         data, pos, "Maximum nesting depth exceeded.", .max_depth
@@ -498,31 +577,25 @@ def _parse_tape_indexed[
                     key_len=k_len,
                 )
             )
-            if len(stack) > 0:
-                ref top = stack[len(stack) - 1]
-                if index_keys and top.is_object:
-                    comptime if eager:
-                        var key_buf = Span(
-                            unsafe_ptr=arena.unsafe_ptr(), length=arena_cap
-                        )
-                        key_index.index_child(
-                            top.node_idx,
-                            pending_key,
-                            node_idx,
-                            nodes,
-                            key_buf,
-                            esc_scratch,
-                        )
-                    else:
-                        key_index.index_child(
-                            top.node_idx,
-                            pending_key,
-                            node_idx,
-                            nodes,
-                            data,
-                            esc_scratch,
-                        )
-                _link_child(nodes, top.node_idx, node_idx, top.contiguous)
+            if not _index_and_link_child[eager, index_keys](
+                nodes,
+                stack,
+                key_index,
+                pending_key,
+                node_idx,
+                data,
+                arena.unsafe_ptr(),
+                arena_cap,
+                esc_scratch,
+            ):
+                return .err(
+                    _make_parse_error(
+                        data,
+                        pos,
+                        "JSON object hash collision limit exceeded.",
+                        .limit_exceeded,
+                    )
+                )
             has_pending_key = False
             ti += 1
             if ti >= n_toks:
@@ -614,7 +687,7 @@ def _parse_tape_indexed[
                 opened_container = True
 
         elif b == Byte(ord("[")):
-            if len(stack) >= MAX_JSON_DEPTH:
+            if len(stack) >= max_depth:
                 return .err(
                     _make_parse_error(
                         data, pos, "Maximum nesting depth exceeded.", .max_depth
@@ -632,31 +705,25 @@ def _parse_tape_indexed[
                     key_len=k_len,
                 )
             )
-            if len(stack) > 0:
-                ref top = stack[len(stack) - 1]
-                if index_keys and top.is_object:
-                    comptime if eager:
-                        var key_buf = Span(
-                            unsafe_ptr=arena.unsafe_ptr(), length=arena_cap
-                        )
-                        key_index.index_child(
-                            top.node_idx,
-                            pending_key,
-                            node_idx,
-                            nodes,
-                            key_buf,
-                            esc_scratch,
-                        )
-                    else:
-                        key_index.index_child(
-                            top.node_idx,
-                            pending_key,
-                            node_idx,
-                            nodes,
-                            data,
-                            esc_scratch,
-                        )
-                _link_child(nodes, top.node_idx, node_idx, top.contiguous)
+            if not _index_and_link_child[eager, index_keys](
+                nodes,
+                stack,
+                key_index,
+                pending_key,
+                node_idx,
+                data,
+                arena.unsafe_ptr(),
+                arena_cap,
+                esc_scratch,
+            ):
+                return .err(
+                    _make_parse_error(
+                        data,
+                        pos,
+                        "JSON object hash collision limit exceeded.",
+                        .limit_exceeded,
+                    )
+                )
             has_pending_key = False
             ti += 1
             if ti >= n_toks:
@@ -732,31 +799,25 @@ def _parse_tape_indexed[
                         key_len=k_len,
                     )
                 )
-            if len(stack) > 0:
-                ref top = stack[len(stack) - 1]
-                if index_keys and top.is_object:
-                    comptime if eager:
-                        var key_buf = Span(
-                            unsafe_ptr=arena.unsafe_ptr(), length=arena_cap
-                        )
-                        key_index.index_child(
-                            top.node_idx,
-                            pending_key,
-                            node_idx,
-                            nodes,
-                            key_buf,
-                            esc_scratch,
-                        )
-                    else:
-                        key_index.index_child(
-                            top.node_idx,
-                            pending_key,
-                            node_idx,
-                            nodes,
-                            data,
-                            esc_scratch,
-                        )
-                _link_child(nodes, top.node_idx, node_idx, top.contiguous)
+            if not _index_and_link_child[eager, index_keys](
+                nodes,
+                stack,
+                key_index,
+                pending_key,
+                node_idx,
+                data,
+                arena.unsafe_ptr(),
+                arena_cap,
+                esc_scratch,
+            ):
+                return .err(
+                    _make_parse_error(
+                        data,
+                        pos,
+                        "JSON object hash collision limit exceeded.",
+                        .limit_exceeded,
+                    )
+                )
             has_pending_key = False
             ti += 2
 
@@ -798,31 +859,25 @@ def _parse_tape_indexed[
                     key_len=k_len,
                 )
             )
-            if len(stack) > 0:
-                ref top = stack[len(stack) - 1]
-                if index_keys and top.is_object:
-                    comptime if eager:
-                        var key_buf = Span(
-                            unsafe_ptr=arena.unsafe_ptr(), length=arena_cap
-                        )
-                        key_index.index_child(
-                            top.node_idx,
-                            pending_key,
-                            node_idx,
-                            nodes,
-                            key_buf,
-                            esc_scratch,
-                        )
-                    else:
-                        key_index.index_child(
-                            top.node_idx,
-                            pending_key,
-                            node_idx,
-                            nodes,
-                            data,
-                            esc_scratch,
-                        )
-                _link_child(nodes, top.node_idx, node_idx, top.contiguous)
+            if not _index_and_link_child[eager, index_keys](
+                nodes,
+                stack,
+                key_index,
+                pending_key,
+                node_idx,
+                data,
+                arena.unsafe_ptr(),
+                arena_cap,
+                esc_scratch,
+            ):
+                return .err(
+                    _make_parse_error(
+                        data,
+                        pos,
+                        "JSON object hash collision limit exceeded.",
+                        .limit_exceeded,
+                    )
+                )
             has_pending_key = False
 
         elif b == Byte(ord("f")):
@@ -863,31 +918,25 @@ def _parse_tape_indexed[
                     key_len=k_len,
                 )
             )
-            if len(stack) > 0:
-                ref top = stack[len(stack) - 1]
-                if index_keys and top.is_object:
-                    comptime if eager:
-                        var key_buf = Span(
-                            unsafe_ptr=arena.unsafe_ptr(), length=arena_cap
-                        )
-                        key_index.index_child(
-                            top.node_idx,
-                            pending_key,
-                            node_idx,
-                            nodes,
-                            key_buf,
-                            esc_scratch,
-                        )
-                    else:
-                        key_index.index_child(
-                            top.node_idx,
-                            pending_key,
-                            node_idx,
-                            nodes,
-                            data,
-                            esc_scratch,
-                        )
-                _link_child(nodes, top.node_idx, node_idx, top.contiguous)
+            if not _index_and_link_child[eager, index_keys](
+                nodes,
+                stack,
+                key_index,
+                pending_key,
+                node_idx,
+                data,
+                arena.unsafe_ptr(),
+                arena_cap,
+                esc_scratch,
+            ):
+                return .err(
+                    _make_parse_error(
+                        data,
+                        pos,
+                        "JSON object hash collision limit exceeded.",
+                        .limit_exceeded,
+                    )
+                )
             has_pending_key = False
 
         elif b == Byte(ord("n")):
@@ -928,31 +977,25 @@ def _parse_tape_indexed[
                     key_len=k_len,
                 )
             )
-            if len(stack) > 0:
-                ref top = stack[len(stack) - 1]
-                if index_keys and top.is_object:
-                    comptime if eager:
-                        var key_buf = Span(
-                            unsafe_ptr=arena.unsafe_ptr(), length=arena_cap
-                        )
-                        key_index.index_child(
-                            top.node_idx,
-                            pending_key,
-                            node_idx,
-                            nodes,
-                            key_buf,
-                            esc_scratch,
-                        )
-                    else:
-                        key_index.index_child(
-                            top.node_idx,
-                            pending_key,
-                            node_idx,
-                            nodes,
-                            data,
-                            esc_scratch,
-                        )
-                _link_child(nodes, top.node_idx, node_idx, top.contiguous)
+            if not _index_and_link_child[eager, index_keys](
+                nodes,
+                stack,
+                key_index,
+                pending_key,
+                node_idx,
+                data,
+                arena.unsafe_ptr(),
+                arena_cap,
+                esc_scratch,
+            ):
+                return .err(
+                    _make_parse_error(
+                        data,
+                        pos,
+                        "JSON object hash collision limit exceeded.",
+                        .limit_exceeded,
+                    )
+                )
             has_pending_key = False
 
         elif b == Byte(ord("-")) or (b - Byte(ord("0"))) <= 9:
@@ -992,21 +1035,25 @@ def _parse_tape_indexed[
                         key_len=k_len,
                     )
                 )
-                if len(stack) > 0:
-                    ref top = stack[len(stack) - 1]
-                    if index_keys and top.is_object:
-                        var key_buf = Span(
-                            unsafe_ptr=arena.unsafe_ptr(), length=arena_cap
+                if not _index_and_link_child[True, index_keys](
+                    nodes,
+                    stack,
+                    key_index,
+                    pending_key,
+                    node_idx,
+                    data,
+                    arena.unsafe_ptr(),
+                    arena_cap,
+                    esc_scratch,
+                ):
+                    return .err(
+                        _make_parse_error(
+                            data,
+                            pos,
+                            "JSON object hash collision limit exceeded.",
+                            .limit_exceeded,
                         )
-                        key_index.index_child(
-                            top.node_idx,
-                            pending_key,
-                            node_idx,
-                            nodes,
-                            key_buf,
-                            esc_scratch,
-                        )
-                    _link_child(nodes, top.node_idx, node_idx, top.contiguous)
+                    )
                 has_pending_key = False
             else:
                 var is_float = False
@@ -1042,18 +1089,25 @@ def _parse_tape_indexed[
                         key_len=k_len,
                     )
                 )
-                if len(stack) > 0:
-                    ref top = stack[len(stack) - 1]
-                    if index_keys and top.is_object:
-                        key_index.index_child(
-                            top.node_idx,
-                            pending_key,
-                            node_idx,
-                            nodes,
+                if not _index_and_link_child[False, index_keys](
+                    nodes,
+                    stack,
+                    key_index,
+                    pending_key,
+                    node_idx,
+                    data,
+                    arena.unsafe_ptr(),
+                    arena_cap,
+                    esc_scratch,
+                ):
+                    return .err(
+                        _make_parse_error(
                             data,
-                            esc_scratch,
+                            pos,
+                            "JSON object hash collision limit exceeded.",
+                            .limit_exceeded,
                         )
-                    _link_child(nodes, top.node_idx, node_idx, top.contiguous)
+                    )
                 has_pending_key = False
 
         else:
@@ -1231,21 +1285,32 @@ def parse_tape_with_workspace[
     data: ImmSpan[Byte, _],
     mut positions: List[UInt32],
     mut backslashes: List[UInt32],
+    limits: ParseLimits = ParseLimits(),
 ) -> Result[_ParsedTape]:
     """Parse RFC 8259 JSON bytes reusing caller-owned Stage-1 workspace buffers.
     """
+    var max_bytes = limits.effective_max_bytes()
+    if len(data) > max_bytes:
+        return .err(
+            JsonError.limit_exceeded(
+                t"JSON input size {len(data)} exceeds limit of"
+                t" {max_bytes} bytes."
+            )
+        )
     if not __is_run_in_comptime_interpreter and len(data) >= 128:
         return _parse_tape_indexed[strict, eager, index_keys, padded](
-            data, positions, backslashes
+            data, positions, backslashes, limits
         )
-    return parse_tape[strict, eager, index_keys](data)
+    return parse_tape[strict, eager, index_keys](data, limits)
 
 
 def parse_tape[
     strict: Bool,
     eager: Bool = False,
     index_keys: Bool = True,
-](data: ImmSpan[Byte, _]) -> Result[_ParsedTape]:
+](data: ImmSpan[Byte, _], limits: ParseLimits = ParseLimits()) -> Result[
+    _ParsedTape
+]:
     """Parse RFC 8259 JSON bytes into a flat tape of 32-byte `Node`s.
 
     When `eager=True`, strings and keys are copied/unescaped directly into an
@@ -1254,11 +1319,19 @@ def parse_tape[
     higher parse throughput on object-heavy documents.
     Uses 64-byte SIMD Stage-1 indexing for runtime inputs >= 128 bytes.
     """
-    if not __is_run_in_comptime_interpreter and len(data) >= 128:
+    var n = len(data)
+    var max_bytes = limits.effective_max_bytes()
+    if n > max_bytes:
+        return .err(
+            JsonError.limit_exceeded(
+                t"JSON input size {n} exceeds limit of {max_bytes} bytes."
+            )
+        )
+    if not __is_run_in_comptime_interpreter and n >= 128:
         var positions = List[UInt32]()
         var backslashes = List[UInt32]()
         return _parse_tape_indexed[strict, eager, index_keys, False](
-            data, positions, backslashes
+            data, positions, backslashes, limits
         )
 
     comptime if strict:
@@ -1269,15 +1342,18 @@ def parse_tape[
                 )
             )
 
-    var n = len(data)
     var ptr = data.unsafe_ptr()
     var pos = skip_ws(ptr, 0, n)
     if pos >= n:
         return .err(_make_parse_error(data, pos, "Empty JSON input."))
 
+    var max_depth = limits.effective_max_depth()
+    var max_nodes = limits.max_nodes
     var est_nodes = max(16, n // 12)
+    if max_nodes > 0 and est_nodes > max_nodes:
+        est_nodes = max_nodes
     var nodes = List[Node](capacity=est_nodes)
-    var key_index = KeyIndex()
+    var key_index = KeyIndex(limits.hash_seed)
     var array_slots = List[UInt32]()
     var stack = List[_Frame](capacity=32)
     var esc_scratch = String()
@@ -1292,6 +1368,15 @@ def parse_tape[
     var pending_key = KeySeg()
 
     while True:
+        if max_nodes > 0 and len(nodes) >= max_nodes:
+            return .err(
+                _make_parse_error(
+                    data,
+                    pos,
+                    "Maximum JSON node limit exceeded.",
+                    .limit_exceeded,
+                )
+            )
         var b = ptr[unsafe_offset=pos]
         var node_idx = UInt32(len(nodes))
 
@@ -1305,7 +1390,7 @@ def parse_tape[
         var opened_container = False
 
         if b == Byte(ord("{")):
-            if len(stack) >= MAX_JSON_DEPTH:
+            if len(stack) >= max_depth:
                 return .err(
                     _make_parse_error(
                         data, pos, "Maximum nesting depth exceeded.", .max_depth
@@ -1323,31 +1408,25 @@ def parse_tape[
                     key_len=k_len,
                 )
             )
-            if len(stack) > 0:
-                ref top = stack[len(stack) - 1]
-                if index_keys and top.is_object:
-                    comptime if eager:
-                        var key_buf = Span(
-                            unsafe_ptr=arena.unsafe_ptr(), length=n
-                        )
-                        key_index.index_child(
-                            top.node_idx,
-                            pending_key,
-                            node_idx,
-                            nodes,
-                            key_buf,
-                            esc_scratch,
-                        )
-                    else:
-                        key_index.index_child(
-                            top.node_idx,
-                            pending_key,
-                            node_idx,
-                            nodes,
-                            data,
-                            esc_scratch,
-                        )
-                _link_child(nodes, top.node_idx, node_idx, top.contiguous)
+            if not _index_and_link_child[eager, index_keys](
+                nodes,
+                stack,
+                key_index,
+                pending_key,
+                node_idx,
+                data,
+                arena.unsafe_ptr(),
+                n,
+                esc_scratch,
+            ):
+                return .err(
+                    _make_parse_error(
+                        data,
+                        pos,
+                        "JSON object hash collision limit exceeded.",
+                        .limit_exceeded,
+                    )
+                )
             has_pending_key = False
             pos = skip_ws(ptr, pos + 1, n)
             if pos < n and ptr[unsafe_offset=pos] == Byte(ord("}")):
@@ -1403,7 +1482,7 @@ def parse_tape[
                 opened_container = True
 
         elif b == Byte(ord("[")):
-            if len(stack) >= MAX_JSON_DEPTH:
+            if len(stack) >= max_depth:
                 return .err(
                     _make_parse_error(
                         data, pos, "Maximum nesting depth exceeded.", .max_depth
@@ -1421,31 +1500,25 @@ def parse_tape[
                     key_len=k_len,
                 )
             )
-            if len(stack) > 0:
-                ref top = stack[len(stack) - 1]
-                if index_keys and top.is_object:
-                    comptime if eager:
-                        var key_buf = Span(
-                            unsafe_ptr=arena.unsafe_ptr(), length=n
-                        )
-                        key_index.index_child(
-                            top.node_idx,
-                            pending_key,
-                            node_idx,
-                            nodes,
-                            key_buf,
-                            esc_scratch,
-                        )
-                    else:
-                        key_index.index_child(
-                            top.node_idx,
-                            pending_key,
-                            node_idx,
-                            nodes,
-                            data,
-                            esc_scratch,
-                        )
-                _link_child(nodes, top.node_idx, node_idx, top.contiguous)
+            if not _index_and_link_child[eager, index_keys](
+                nodes,
+                stack,
+                key_index,
+                pending_key,
+                node_idx,
+                data,
+                arena.unsafe_ptr(),
+                n,
+                esc_scratch,
+            ):
+                return .err(
+                    _make_parse_error(
+                        data,
+                        pos,
+                        "JSON object hash collision limit exceeded.",
+                        .limit_exceeded,
+                    )
+                )
             has_pending_key = False
             pos = skip_ws(ptr, pos + 1, n)
             if pos < n and ptr[unsafe_offset=pos] == Byte(ord("]")):
@@ -1501,31 +1574,25 @@ def parse_tape[
                         key_len=k_len,
                     )
                 )
-            if len(stack) > 0:
-                ref top = stack[len(stack) - 1]
-                if index_keys and top.is_object:
-                    comptime if eager:
-                        var key_buf = Span(
-                            unsafe_ptr=arena.unsafe_ptr(), length=n
-                        )
-                        key_index.index_child(
-                            top.node_idx,
-                            pending_key,
-                            node_idx,
-                            nodes,
-                            key_buf,
-                            esc_scratch,
-                        )
-                    else:
-                        key_index.index_child(
-                            top.node_idx,
-                            pending_key,
-                            node_idx,
-                            nodes,
-                            data,
-                            esc_scratch,
-                        )
-                _link_child(nodes, top.node_idx, node_idx, top.contiguous)
+            if not _index_and_link_child[eager, index_keys](
+                nodes,
+                stack,
+                key_index,
+                pending_key,
+                node_idx,
+                data,
+                arena.unsafe_ptr(),
+                n,
+                esc_scratch,
+            ):
+                return .err(
+                    _make_parse_error(
+                        data,
+                        pos,
+                        "JSON object hash collision limit exceeded.",
+                        .limit_exceeded,
+                    )
+                )
             has_pending_key = False
             pos = close_q + 1
 
@@ -1556,31 +1623,25 @@ def parse_tape[
                     key_len=k_len,
                 )
             )
-            if len(stack) > 0:
-                ref top = stack[len(stack) - 1]
-                if index_keys and top.is_object:
-                    comptime if eager:
-                        var key_buf = Span(
-                            unsafe_ptr=arena.unsafe_ptr(), length=n
-                        )
-                        key_index.index_child(
-                            top.node_idx,
-                            pending_key,
-                            node_idx,
-                            nodes,
-                            key_buf,
-                            esc_scratch,
-                        )
-                    else:
-                        key_index.index_child(
-                            top.node_idx,
-                            pending_key,
-                            node_idx,
-                            nodes,
-                            data,
-                            esc_scratch,
-                        )
-                _link_child(nodes, top.node_idx, node_idx, top.contiguous)
+            if not _index_and_link_child[eager, index_keys](
+                nodes,
+                stack,
+                key_index,
+                pending_key,
+                node_idx,
+                data,
+                arena.unsafe_ptr(),
+                n,
+                esc_scratch,
+            ):
+                return .err(
+                    _make_parse_error(
+                        data,
+                        pos,
+                        "JSON object hash collision limit exceeded.",
+                        .limit_exceeded,
+                    )
+                )
             has_pending_key = False
             pos += 4
 
@@ -1611,31 +1672,25 @@ def parse_tape[
                     key_len=k_len,
                 )
             )
-            if len(stack) > 0:
-                ref top = stack[len(stack) - 1]
-                if index_keys and top.is_object:
-                    comptime if eager:
-                        var key_buf = Span(
-                            unsafe_ptr=arena.unsafe_ptr(), length=n
-                        )
-                        key_index.index_child(
-                            top.node_idx,
-                            pending_key,
-                            node_idx,
-                            nodes,
-                            key_buf,
-                            esc_scratch,
-                        )
-                    else:
-                        key_index.index_child(
-                            top.node_idx,
-                            pending_key,
-                            node_idx,
-                            nodes,
-                            data,
-                            esc_scratch,
-                        )
-                _link_child(nodes, top.node_idx, node_idx, top.contiguous)
+            if not _index_and_link_child[eager, index_keys](
+                nodes,
+                stack,
+                key_index,
+                pending_key,
+                node_idx,
+                data,
+                arena.unsafe_ptr(),
+                n,
+                esc_scratch,
+            ):
+                return .err(
+                    _make_parse_error(
+                        data,
+                        pos,
+                        "JSON object hash collision limit exceeded.",
+                        .limit_exceeded,
+                    )
+                )
             has_pending_key = False
             pos += 5
 
@@ -1666,31 +1721,25 @@ def parse_tape[
                     key_len=k_len,
                 )
             )
-            if len(stack) > 0:
-                ref top = stack[len(stack) - 1]
-                if index_keys and top.is_object:
-                    comptime if eager:
-                        var key_buf = Span(
-                            unsafe_ptr=arena.unsafe_ptr(), length=n
-                        )
-                        key_index.index_child(
-                            top.node_idx,
-                            pending_key,
-                            node_idx,
-                            nodes,
-                            key_buf,
-                            esc_scratch,
-                        )
-                    else:
-                        key_index.index_child(
-                            top.node_idx,
-                            pending_key,
-                            node_idx,
-                            nodes,
-                            data,
-                            esc_scratch,
-                        )
-                _link_child(nodes, top.node_idx, node_idx, top.contiguous)
+            if not _index_and_link_child[eager, index_keys](
+                nodes,
+                stack,
+                key_index,
+                pending_key,
+                node_idx,
+                data,
+                arena.unsafe_ptr(),
+                n,
+                esc_scratch,
+            ):
+                return .err(
+                    _make_parse_error(
+                        data,
+                        pos,
+                        "JSON object hash collision limit exceeded.",
+                        .limit_exceeded,
+                    )
+                )
             has_pending_key = False
             pos += 4
 
@@ -1720,21 +1769,25 @@ def parse_tape[
                     key_len=k_len,
                 )
                 nodes.append(num_node)
-                if len(stack) > 0:
-                    ref top = stack[len(stack) - 1]
-                    if index_keys and top.is_object:
-                        var key_buf = Span(
-                            unsafe_ptr=arena.unsafe_ptr(), length=n
+                if not _index_and_link_child[True, index_keys](
+                    nodes,
+                    stack,
+                    key_index,
+                    pending_key,
+                    node_idx,
+                    data,
+                    arena.unsafe_ptr(),
+                    n,
+                    esc_scratch,
+                ):
+                    return .err(
+                        _make_parse_error(
+                            data,
+                            pos,
+                            "JSON object hash collision limit exceeded.",
+                            .limit_exceeded,
                         )
-                        key_index.index_child(
-                            top.node_idx,
-                            pending_key,
-                            node_idx,
-                            nodes,
-                            key_buf,
-                            esc_scratch,
-                        )
-                    _link_child(nodes, top.node_idx, node_idx, top.contiguous)
+                    )
                 has_pending_key = False
                 pos = end_pos
             else:
@@ -1761,18 +1814,25 @@ def parse_tape[
                         key_len=k_len,
                     )
                 )
-                if len(stack) > 0:
-                    ref top = stack[len(stack) - 1]
-                    if index_keys and top.is_object:
-                        key_index.index_child(
-                            top.node_idx,
-                            pending_key,
-                            node_idx,
-                            nodes,
+                if not _index_and_link_child[False, index_keys](
+                    nodes,
+                    stack,
+                    key_index,
+                    pending_key,
+                    node_idx,
+                    data,
+                    arena.unsafe_ptr(),
+                    n,
+                    esc_scratch,
+                ):
+                    return .err(
+                        _make_parse_error(
                             data,
-                            esc_scratch,
+                            pos,
+                            "JSON object hash collision limit exceeded.",
+                            .limit_exceeded,
                         )
-                    _link_child(nodes, top.node_idx, node_idx, top.contiguous)
+                    )
                 has_pending_key = False
                 pos = end_pos
 

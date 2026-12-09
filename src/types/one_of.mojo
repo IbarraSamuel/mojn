@@ -1,7 +1,8 @@
 """Reflectable `Variant` wrapper (`OneOf`) for polymorphic JSON deserialization and serialization."""
 
-from std.builtin.variadics import TypeList
 from std.utils import Variant
+
+from .._compat import TypeList, rebind_var
 
 from .reflection import _VariantConstructible
 

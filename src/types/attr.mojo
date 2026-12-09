@@ -1,10 +1,14 @@
 """Schema customization annotations (`json_attr`, `CaseStyle`) and compile-time metadata queries."""
 
-from std.builtin.enum_like import EnumLike
-from std.builtin.rebind import downcast
-from std.builtin.variadics import ParameterList, TypeList
-from std.collections.string.string_span import get_static_string
 from std.memory import MutPointer
+
+from .._compat import (
+    EnumLike,
+    ParameterList,
+    TypeList,
+    downcast,
+    get_static_string,
+)
 
 from ..error import JsonError
 
@@ -22,7 +26,7 @@ struct CaseStyle(EnumLike, Equatable, TrivialRegisterPassable, Writable):
     comptime screaming_snake = Self(4)
     comptime screaming_kebab = Self(5)
 
-    comptime _enum_case_names = ParameterList.of[
+    comptime _enum_case_names = ParameterList.Of[
         "snake".value,
         "kebab".value,
         "camel".value,
@@ -30,7 +34,7 @@ struct CaseStyle(EnumLike, Equatable, TrivialRegisterPassable, Writable):
         "screaming_snake".value,
         "screaming_kebab".value,
     ].values
-    comptime _enum_case_types = TypeList.splat[6, Tuple[]].values
+    comptime _enum_case_types = TypeList.Splat[6, Tuple[]].values
 
     @inline(.always)
     def _get_enum_discriminant(self) -> Int:
@@ -493,7 +497,7 @@ def _write_field_default[
             comptime if conforms_to(FT[i], _IsDefaultAttr):
                 if not written:
                     comptime AttrT = FT[i]
-                    comptime ValT = reflect[AttrT].field_at[0].T
+                    comptime ValT = reflect[AttrT].FieldAt[0].T
                     ref val_ref = reflect[AttrT].field_ref[0](attrs[i])
                     comptime if ValT == FieldT:
                         comptime assert conforms_to(ValT, Copyable)

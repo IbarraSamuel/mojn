@@ -8,14 +8,7 @@ Credits:
 """
 
 from std.bit import count_trailing_zeros
-from std.builtin._enum import __Enum, __Union
-from std.builtin.enum_like import EnumLike
-from std.builtin.globals import global_constant
-from std.builtin.rebind import downcast
-from std.builtin.tuple import __TupleLike
-from std.builtin.variadics import TypeList
 from std.collections import Array, Dict, ImmSpan, List, Set, Span
-from std.collections.string.string_span import get_static_string
 from std.memory import (
     ImmPointer,
     MutPointer,
@@ -25,6 +18,18 @@ from std.memory import (
     unsafe_memcpy,
 )
 from std.utils import Variant
+
+from .._compat import (
+    EnumLike,
+    TypeList,
+    __Enum,
+    __TupleLike,
+    __Union,
+    downcast,
+    get_static_string,
+    global_constant,
+    union_payload_ptr,
+)
 
 from ..result import Result
 from ..tape.fmt_num import (
@@ -46,6 +51,7 @@ from .attr import (
     _union_content,
     _union_tag,
 )
+from .codec import JsonSerializable, JsonSerializer
 from .reflection import (
     _DictKeyType,
     _DictValType,
@@ -54,6 +60,7 @@ from .reflection import (
     _VariantConstructible,
     _static_len,
 )
+from .sink import ByteBufferSink, _is_byte_buffer_sink
 
 comptime _HEX_LOWER: StaticString = "0123456789abcdef"
 comptime _SIMD_W: Int = 16
@@ -150,16 +157,18 @@ def _struct_has_guaranteed_prior_field[T: AnyType, fi: Int]() -> Bool:
 # --- 4 KB Stack-Buffered Byte Writer ---
 
 
-struct _JsonBuf[W: Writer, origin: MutOrigin](Movable):
-    """High-throughput serializer buffer.
+struct _JsonBuf[W: AnyType, origin: MutOrigin](JsonSerializer, Movable):
+    """High-throughput serializer buffer unified over `ByteBufferSink` and `Writer`.
 
-    When `W == String`, writes directly into the destination `String`'s raw
-    backing buffer (zero intermediate copy, zero flushes). For arbitrary custom
-    `Writer` implementations, batches writes through a 4 KB stack buffer.
+    When `W` conforms to `ByteBufferSink` (including `String` via localized
+    `__extension` and custom zero-copy buffers such as `perno.bytes.BytesMut`),
+    writes directly into the destination's spare window (zero intermediate copy,
+    zero flushes). For arbitrary `Writer` types, batches writes through a 4 KB
+    stack buffer.
     """
 
-    comptime _IS_STRING = Self.W == String
-    comptime _STACK_CAP = 1 if Self._IS_STRING else _BUF_CAP
+    comptime _IS_SINK = _is_byte_buffer_sink[Self.W]()
+    comptime _STACK_CAP = 1 if Self._IS_SINK else _BUF_CAP
 
     var buf: Array[Byte, Self._STACK_CAP]
     var sptr: MutPointer[Byte, MutUntrackedOrigin]
@@ -169,19 +178,18 @@ struct _JsonBuf[W: Writer, origin: MutOrigin](Movable):
 
     @inline(.always)
     def __init__(out self, mut writer: Self.W, initial_hint: Int = 0):
+        comptime assert Self._IS_SINK or conforms_to(
+            Self.W, Writer
+        ), "_JsonBuf destination must conform to ByteBufferSink or Writer"
         self.buf = Array[Byte, Self._STACK_CAP](uninitialized=True)
         self.out = Pointer(to=writer).unsafe_origin_cast[Self.origin]()
-        comptime if Self._IS_STRING:
-            ref s = Pointer(to=writer).unsafe_bitcast[String]()[]
-            var start_pos = s.byte_length()
-            var init_cap = max(
-                s.capacity_bytes(), max(start_pos + initial_hint, 256)
-            )
-            self.sptr = s.unsafe_ptr_mut(init_cap).unsafe_origin_cast[
-                MutUntrackedOrigin
-            ]()
-            self.pos = start_pos
-            self.cap = s.capacity_bytes()
+        comptime if Self._IS_SINK:
+            ref sink = rebind[downcast[Self.W, ByteBufferSink]](writer)
+            if initial_hint > 0 and sink.spare_cap() < initial_hint:
+                sink.ensure_spare(initial_hint)
+            self.sptr = sink.unsafe_spare_ptr()
+            self.pos = 0
+            self.cap = sink.spare_cap()
         else:
             self.sptr = self.buf.unsafe_ptr().unsafe_origin_cast[
                 MutUntrackedOrigin
@@ -191,7 +199,7 @@ struct _JsonBuf[W: Writer, origin: MutOrigin](Movable):
 
     @inline(.always)
     def _dst_ptr(mut self) -> MutPointer[Byte, MutUntrackedOrigin]:
-        comptime if Self._IS_STRING:
+        comptime if Self._IS_SINK:
             return self.sptr
         else:
             return self.buf.unsafe_ptr().unsafe_origin_cast[
@@ -199,24 +207,29 @@ struct _JsonBuf[W: Writer, origin: MutOrigin](Movable):
             ]()
 
     @inline(.never)
-    def _grow_string(mut self, needed: Int):
-        comptime if Self._IS_STRING:
-            ref s = self.out.unsafe_bitcast[String]()[]
-            s.resize(unsafe_uninit_length=self.pos)
-            var new_cap = max(self.cap * 2, self.pos + needed + 256)
-            self.sptr = s.unsafe_ptr_mut(new_cap).unsafe_origin_cast[
-                MutUntrackedOrigin
-            ]()
-            self.cap = s.capacity_bytes()
+    def _grow_sink(mut self, needed: Int):
+        comptime if Self._IS_SINK:
+            ref sink = rebind[downcast[Self.W, ByteBufferSink]](self.out[])
+            if self.pos > 0:
+                sink.unsafe_advance(self.pos)
+                self.pos = 0
+            sink.ensure_spare(max(needed, 256))
+            self.sptr = sink.unsafe_spare_ptr()
+            self.cap = sink.spare_cap()
 
     @inline(.always)
     def flush(mut self):
-        comptime if Self._IS_STRING:
-            ref s = self.out.unsafe_bitcast[String]()[]
-            s.resize(unsafe_uninit_length=self.pos)
+        comptime if Self._IS_SINK:
+            if self.pos > 0:
+                ref sink = rebind[downcast[Self.W, ByteBufferSink]](self.out[])
+                sink.unsafe_advance(self.pos)
+                self.pos = 0
+                self.sptr = sink.unsafe_spare_ptr()
+                self.cap = sink.spare_cap()
         else:
             if self.pos > 0:
-                self.out[].write_string(
+                ref w = rebind[downcast[Self.W, Writer]](self.out[])
+                w.write_string(
                     StringSpan(
                         unsafe_from_utf8=Span(
                             unsafe_ptr=self.buf.unsafe_ptr(), length=self.pos
@@ -227,9 +240,9 @@ struct _JsonBuf[W: Writer, origin: MutOrigin](Movable):
 
     @inline(.always)
     def ensure(mut self, n: Int):
-        comptime if Self._IS_STRING:
+        comptime if Self._IS_SINK:
             if self.pos + n > self.cap:
-                self._grow_string(n)
+                self._grow_sink(n)
         else:
             if self.pos + n > _BUF_CAP:
                 self.flush()
@@ -244,7 +257,7 @@ struct _JsonBuf[W: Writer, origin: MutOrigin](Movable):
     def put_bytes(mut self, ptr: ImmPointer[Byte, _], n: Int):
         if n == 0:
             return
-        comptime if Self._IS_STRING:
+        comptime if Self._IS_SINK:
             self.ensure(n)
             unsafe_memcpy(
                 dest=self.sptr.unsafe_offset(self.pos), src=ptr, count=n
@@ -264,7 +277,8 @@ struct _JsonBuf[W: Writer, origin: MutOrigin](Movable):
                 unsafe_memcpy(dest=self.buf.unsafe_ptr(), src=ptr, count=n)
                 self.pos = n
             else:
-                self.out[].write_string(
+                ref w = rebind[downcast[Self.W, Writer]](self.out[])
+                w.write_string(
                     StringSpan(unsafe_from_utf8=Span(unsafe_ptr=ptr, length=n))
                 )
 
@@ -273,7 +287,7 @@ struct _JsonBuf[W: Writer, origin: MutOrigin](Movable):
         """Write `\"<raw>\"` (or `\"<raw>\":` when `colon=True`) in one ensured copy.
         """
         var extra = 3 if colon else 2
-        comptime if Self._IS_STRING:
+        comptime if Self._IS_SINK:
             self.ensure(n + extra)
             var dst = self.sptr.unsafe_offset(self.pos)
             dst[unsafe_offset=0] = Byte(ord('"'))
@@ -438,7 +452,7 @@ struct _JsonBuf[W: Writer, origin: MutOrigin](Movable):
         var n = len(bytes)
         var ptr = bytes.unsafe_ptr()
 
-        comptime if Self._IS_STRING:
+        comptime if Self._IS_SINK:
             if n <= 2048:
                 # One upfront ensure covers worst-case 6x escaping + 16B SIMD slack.
                 self.ensure(n * 6 + 18)
@@ -492,6 +506,70 @@ struct _JsonBuf[W: Writer, origin: MutOrigin](Movable):
             i += 1
 
         self.put_byte(Byte(ord('"')))
+
+    # --- `JsonSerializer` conformance ---
+
+    @inline(.always)
+    def write_null(mut self):
+        self.put_null()
+
+    @inline(.always)
+    def write_bool(mut self, v: Bool):
+        self.put_bool(v)
+
+    @inline(.always)
+    def write_i64(mut self, v: Int64):
+        self.put_i64(v)
+
+    @inline(.always)
+    def write_u64(mut self, v: UInt64):
+        self.put_u64(v)
+
+    @inline(.always)
+    def write_f64(mut self, v: Float64):
+        self.put_float[.float64](v)
+
+    @inline(.always)
+    def write_f32(mut self, v: Float32):
+        self.put_float[.float32](v)
+
+    @inline(.always)
+    def write_str(mut self, s: StringSpan):
+        self.put_json_string(s.as_bytes())
+
+    @inline(.always)
+    def write_raw_json(mut self, raw: StringSpan):
+        var b = raw.as_bytes()
+        self.put_bytes(b.unsafe_ptr(), len(b))
+
+    @inline(.always)
+    def begin_object(mut self):
+        self.put_byte(Byte(ord("{")))
+
+    @inline(.always)
+    def end_object(mut self):
+        self.put_byte(Byte(ord("}")))
+
+    @inline(.always)
+    def write_key(mut self, key: StringSpan):
+        self.put_json_string(key.as_bytes())
+        self.put_byte(Byte(ord(":")))
+
+    @inline(.always)
+    def begin_array(mut self):
+        self.put_byte(Byte(ord("[")))
+
+    @inline(.always)
+    def end_array(mut self):
+        self.put_byte(Byte(ord("]")))
+
+    @inline(.always)
+    def write_comma(mut self):
+        self.put_byte(Byte(ord(",")))
+
+    @inline(.always)
+    def write_value[V: AnyType](mut self, ref val: V):
+        _write_json_buf[False](val, self, 0, 0)
 
 
 def write_json_string(bytes: ImmSpan[Byte, _], mut writer: Some[Writer]):
@@ -685,6 +763,10 @@ def _write_json_buf[
         case _:
             pass
 
+    comptime if conforms_to(T, JsonSerializable):
+        rebind[downcast[T, JsonSerializable]](val).write_json(jb)
+        return
+
     comptime if bname == "StringSpan":
         ref sp = rebind[StringSpan[ImmOrigin(origin_of(val))]](val)
         jb.put_json_string(sp.as_bytes())
@@ -857,7 +939,7 @@ def _write_json_buf[
                     Trait=AnyType, downcast[CaseT, __TupleLike].__element_types
                 ]()
                 ref payload_tup = rebind[downcast[CaseT, __TupleLike]](
-                    uv._unsafe_get_enum_payload[ci]()
+                    union_payload_ptr[E, ci](uv)[]
                 )
 
                 comptime if case .some(tag_key) = tag_opt:
@@ -971,6 +1053,9 @@ def _write_json_buf[
 
 def write_json[T: AnyType](ref val: T, mut writer: Some[Writer]):
     """Serialize any supported Mojo value or struct to compact RFC 8259 JSON into `writer`.
+
+    Automatically takes the zero-copy direct-buffer path whenever `writer`
+    conforms to `ByteBufferSink` (including `String` via localized `__extension`).
     """
     var jb = _JsonBuf[type_of(writer), origin_of(writer)](writer)
     _write_json_buf[False](val, jb, 0, 0)
@@ -983,6 +1068,25 @@ def write_json_pretty[
     """Serialize any supported Mojo value or struct to pretty-printed RFC 8259 JSON into `writer`.
     """
     var jb = _JsonBuf[type_of(writer), origin_of(writer)](writer)
+    _write_json_buf[True](val, jb, 0, indent)
+    jb.flush()
+
+
+def write_json_to_sink[
+    T: AnyType, S: ByteBufferSink
+](ref val: T, mut sink: S, initial_hint: Int = 0):
+    """Serialize `val` directly into any `ByteBufferSink` (zero copies, zero flushes).
+    """
+    var jb = _JsonBuf[S, origin_of(sink)](sink, initial_hint)
+    _write_json_buf[False](val, jb, 0, 0)
+    jb.flush()
+
+
+def write_json_pretty_to_sink[
+    T: AnyType, S: ByteBufferSink
+](ref val: T, mut sink: S, indent: Int = 2, initial_hint: Int = 0):
+    """Pretty-print `val` directly into any `ByteBufferSink`."""
+    var jb = _JsonBuf[S, origin_of(sink)](sink, initial_hint)
     _write_json_buf[True](val, jb, 0, indent)
     jb.flush()
 
@@ -1030,6 +1134,9 @@ struct _NodeSerFrame(TrivialRegisterPassable):
     var is_object: Bool
 
 
+comptime _INLINE_SER_STACK: Int = 64
+
+
 def _write_node_as_json_buf[
     is_eager: Bool
 ](
@@ -1038,12 +1145,17 @@ def _write_node_as_json_buf[
     root_idx: UInt32,
     mut jb: _JsonBuf[_, _],
 ):
-    """Iterative zero-recursion flat-tape serializer."""
+    """Iterative zero-recursion, zero-heap-alloc (depth <= 64) flat-tape serializer.
+    """
     if root_idx == NO_NODE:
         jb.put_null()
         return
 
-    var stack = List[_NodeSerFrame](capacity=32)
+    var inline_stack = Array[_NodeSerFrame, _INLINE_SER_STACK](
+        uninitialized=True
+    )
+    var spill_stack = List[_NodeSerFrame]()
+    var stack_len = 0
     var cur = root_idx
 
     while True:
@@ -1090,12 +1202,15 @@ def _write_node_as_json_buf[
                 if fc == NO_NODE:
                     jb.put_byte(Byte(ord("]")))
                 else:
-                    stack.append(
-                        _NodeSerFrame(
-                            nodes_ptr[unsafe_offset=Int(fc)].next_sibling,
-                            False,
-                        )
+                    var frame = _NodeSerFrame(
+                        nodes_ptr[unsafe_offset=Int(fc)].next_sibling,
+                        False,
                     )
+                    if stack_len < _INLINE_SER_STACK:
+                        inline_stack[stack_len] = frame
+                    else:
+                        spill_stack.append(frame)
+                    stack_len += 1
                     cur = fc
                     opened = True
             case .object:
@@ -1118,7 +1233,12 @@ def _write_node_as_json_buf[
                             Int(c.key_len),
                             True,
                         )
-                    stack.append(_NodeSerFrame(c.next_sibling, True))
+                    var frame = _NodeSerFrame(c.next_sibling, True)
+                    if stack_len < _INLINE_SER_STACK:
+                        inline_stack[stack_len] = frame
+                    else:
+                        spill_stack.append(frame)
+                    stack_len += 1
                     cur = fc
                     opened = True
 
@@ -1127,8 +1247,14 @@ def _write_node_as_json_buf[
 
         # Advance to next sibling or close finished containers.
         var has_next = False
-        while len(stack) > 0:
-            ref top = stack[len(stack) - 1]
+        while stack_len > 0:
+            var top_idx = stack_len - 1
+            var top = (
+                inline_stack[top_idx] if top_idx
+                < _INLINE_SER_STACK else spill_stack[
+                    top_idx - _INLINE_SER_STACK
+                ]
+            )
             var nxt = top.next_sibling
             if nxt != NO_NODE:
                 jb.put_byte(Byte(ord(",")))
@@ -1147,12 +1273,19 @@ def _write_node_as_json_buf[
                             Int(c.key_len),
                             True,
                         )
-                top.next_sibling = c.next_sibling
+                if top_idx < _INLINE_SER_STACK:
+                    inline_stack[top_idx].next_sibling = c.next_sibling
+                else:
+                    spill_stack[
+                        top_idx - _INLINE_SER_STACK
+                    ].next_sibling = c.next_sibling
                 cur = nxt
                 has_next = True
                 break
-            var frame = stack.pop()
-            jb.put_byte(Byte(ord("}")) if frame.is_object else Byte(ord("]")))
+            stack_len -= 1
+            if top_idx >= _INLINE_SER_STACK:
+                _ = spill_stack.pop()
+            jb.put_byte(Byte(ord("}")) if top.is_object else Byte(ord("]")))
         if not has_next:
             break
 
@@ -1167,5 +1300,19 @@ def _write_node_as_json[
     initial_hint: Int = 256,
 ):
     var jb = _JsonBuf[type_of(writer), origin_of(writer)](writer, initial_hint)
+    _write_node_as_json_buf[is_eager](doc_ptr, nodes_ptr, node_idx, jb)
+    jb.flush()
+
+
+def _write_node_as_json_to_sink[
+    is_eager: Bool, S: ByteBufferSink
+](
+    doc_ptr: ImmPointer[Byte, _],
+    nodes_ptr: ImmPointer[Node, _],
+    node_idx: UInt32,
+    mut sink: S,
+    initial_hint: Int = 0,
+):
+    var jb = _JsonBuf[S, origin_of(sink)](sink, initial_hint)
     _write_node_as_json_buf[is_eager](doc_ptr, nodes_ptr, node_idx, jb)
     jb.flush()

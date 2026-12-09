@@ -1,141 +1,27 @@
-"""Owning `JsonDocument` handle and single-pass `Mode.eager` materializer."""
+"""Owning `JsonDocument` handle."""
 
-from std.collections import ImmSpan, List, Span
-from std.memory import ImmPointer, Pointer, unsafe_memcpy
+from std.collections import ImmSpan, List
+from std.memory import ImmPointer, Pointer
 from std.utils import Variant
 
 from ..error import JsonError
 from ..mode import Mode
 from ..result import Result
-from ..tape.decode import (
-    decode_float64_unchecked,
-    decode_int64,
-    decode_string_to_buf_unchecked,
-    decode_uint64,
-)
-from ..tape.key_index import KEY_ESCAPE_BIT
-from ..tape.node import NO_NODE, Node, NodeFlags, NodeKind
-from ..tape.reader import _ParsedTape
+from ..tape.node import NO_NODE, Node, NodeKind
 from .kind import KindTag, _Kind
+from .sink import ByteBufferSink
 from .store import _Store
 from .view import (
     Json,
+    JsonArray,
     JsonItemIter,
     JsonIter,
     JsonKeyIter,
+    JsonObject,
     JsonSpanItemIter,
     JsonStrItemIter,
     KindPayload,
 )
-
-
-def _materialize_eager(
-    data: ImmSpan[Byte, _], var tape: _ParsedTape
-) -> JsonDocument[Mode.eager, ImmUntrackedOrigin]:
-    """Single-pass materialization into owned arena & inline 64-bit scalar nodes.
-
-    After this returns, the resulting `JsonDocument[Mode.eager]` has zero
-    lifetime dependency on `data` and every string, key, integer, float, and
-    array element is accessible in O(1).
-    """
-    var nodes, key_index, _, array_slots, root_idx = tape^.into_parts()
-
-    var n_nodes = len(nodes)
-    var n_ptr = nodes.unsafe_ptr()
-    var src_ptr = data.unsafe_ptr()
-
-    # Pass 1: upper-bound arena size for all keys + string values.
-    var total_bytes = 0
-    for i in range(n_nodes):
-        ref node = n_ptr[unsafe_offset=i]
-        total_bytes += Int(node.key_len)
-        if node.kind == NodeKind.string:
-            total_bytes += Int(node.len)
-
-    # SAFETY: `arena` is written monotonically up to `arena_pos` and truncated
-    # to `arena_pos` before being stored in `_Store`.
-    var arena = List[Byte](unsafe_uninit_length=max(1, total_bytes))
-    var arena_ptr = arena.unsafe_ptr()
-    var arena_pos = 0
-
-    # Pass 2: materialize keys, string values, and pack 64-bit numbers inline.
-    for i in range(n_nodes):
-        ref node = n_ptr[unsafe_offset=i]
-        if node.key_len > 0:
-            var k_raw = Span(
-                unsafe_ptr=src_ptr.unsafe_offset(Int(node.key_start)),
-                length=Int(node.key_len),
-            )
-            var dst_start = arena_pos
-            var written = decode_string_to_buf_unchecked(
-                k_raw, node.key_flags, arena_ptr.unsafe_offset(arena_pos)
-            )
-            node.key_start = UInt32(dst_start)
-            node.key_len = UInt32(written)
-            node.key_flags &= ~NodeFlags.has_escape
-            node.key_tag = (
-                arena_ptr[unsafe_offset=dst_start] if written > 0 else 0
-            )
-            arena_pos += written
-
-        match node.kind:
-            case .string:
-                var s_raw = Span(
-                    unsafe_ptr=src_ptr.unsafe_offset(Int(node.start)),
-                    length=Int(node.len),
-                )
-                var dst_start = arena_pos
-                var written = decode_string_to_buf_unchecked(
-                    s_raw, node.flags, arena_ptr.unsafe_offset(arena_pos)
-                )
-                node.start = UInt32(dst_start)
-                node.len = UInt32(written)
-                node.flags &= ~NodeFlags.has_escape
-                arena_pos += written
-            case .integer:
-                var raw = Span(
-                    unsafe_ptr=src_ptr.unsafe_offset(Int(node.start)),
-                    length=Int(node.len),
-                )
-                var ri = decode_int64(raw)
-                if ri.is_ok():
-                    node.pack_u64(UInt64(ri.unsafe_take_value()))
-                else:
-                    var ru = decode_uint64(raw)
-                    if ru.is_ok():
-                        node.pack_u64(ru.unsafe_take_value())
-                        node.flags |= NodeFlags.is_unsigned
-                    else:
-                        # Very large integer outside 64-bit range -> promote to Float64
-                        var fv = decode_float64_unchecked(raw)
-                        var bits = Pointer(to=fv).unsafe_bitcast[UInt64]()[]
-                        node.kind = NodeKind.float
-                        node.pack_u64(bits)
-            case .float:
-                var raw = Span(
-                    unsafe_ptr=src_ptr.unsafe_offset(Int(node.start)),
-                    length=Int(node.len),
-                )
-                var fv = decode_float64_unchecked(raw)
-                var bits = Pointer(to=fv).unsafe_bitcast[UInt64]()[]
-                node.pack_u64(bits)
-            case _:
-                pass
-
-    arena.resize(unsafe_uninit_length=arena_pos)
-
-    # Clear escape bits in KeyIndex slots now that all keys are decoded in `arena`.
-    var s_ptr = key_index.slots.unsafe_ptr()
-    for i in range(len(key_index.slots)):
-        var slot = s_ptr[unsafe_offset=i]
-        if not slot.is_empty() and (slot.key_len_flags & KEY_ESCAPE_BIT) != 0:
-            var new_len = n_ptr[unsafe_offset=Int(slot.node_idx)].key_len
-            s_ptr[unsafe_offset=i].key_len_flags = new_len
-
-    var store = _Store(key_index^, arena^, array_slots^)
-    return JsonDocument[Mode.eager, ImmUntrackedOrigin](
-        ImmSpan[Byte, ImmUntrackedOrigin](), nodes^, store^, root_idx
-    )
 
 
 struct JsonDocument[
@@ -284,6 +170,42 @@ struct JsonDocument[
 
     def write_to(self, mut w: Some[Writer]):
         self.root()._write_to_hinted(w, max(256, len(self.nodes) * 16))
+
+    def write_to_sink[S: ByteBufferSink](self, mut sink: S):
+        """Serialize this document directly into any `ByteBufferSink`."""
+        self.root().write_to_sink(sink, 0)
+
+    @inline(.always)
+    def as_bool(ref self) -> Optional[Bool]:
+        return self.root().as_bool()
+
+    @inline(.always)
+    def as_int64(ref self) -> Optional[Int64]:
+        return self.root().as_int64()
+
+    @inline(.always)
+    def as_uint64(ref self) -> Optional[UInt64]:
+        return self.root().as_uint64()
+
+    @inline(.always)
+    def as_float64(ref self) -> Optional[Float64]:
+        return self.root().as_float64()
+
+    @inline(.always)
+    def as_string(ref self) -> Optional[String]:
+        return self.root().as_string()
+
+    @inline(.always)
+    def as_array(
+        ref self,
+    ) -> Optional[JsonArray[ImmOrigin(origin_of(self)), Self.mode]]:
+        return self.root().as_array()
+
+    @inline(.always)
+    def as_object(
+        ref self,
+    ) -> Optional[JsonObject[ImmOrigin(origin_of(self)), Self.mode]]:
+        return self.root().as_object()
 
     def to_json(self) -> String:
         """Serialize this document directly into a pre-sized compact JSON `String`.

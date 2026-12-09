@@ -10,10 +10,11 @@ Credits:
 """
 
 from std.bit import count_leading_zeros
-from std.builtin.globals import global_constant
 from std.collections import ImmSpan
 from std.math import isinf
 from std.memory import ImmPointer, Pointer, bitcast
+
+from .._compat import global_constant
 
 from .fast_float_tables import (
     LARGEST_POWER_OF_FIVE,

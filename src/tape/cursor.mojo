@@ -2,8 +2,16 @@
 
 Builds only the 64-byte SIMD Stage-1 structural index (`build_stage1_index`)
 with zero flat-tape `Node` allocation and zero `KeyIndex` hashing. Unused
-subtrees are skipped in O(tokens) via bracket depth counting without inspecting
-skipped strings, numbers, or whitespace.
+subtrees are skipped in O(tokens) via an O(1)-stack bitset bracket matcher
+without decoding skipped strings, numbers, or whitespace.
+
+On-Demand validation semantics:
+- Skipped subtrees are structurally bracket-balanced (`{}` / `[]` mismatch and
+  `max_depth` are rejected), while scalar syntax inside skipped subtrees is
+  deferred (matching simdjson On-Demand).
+- `find_field` matches the first occurrence of a key in an object.
+- For full RFC 8259 validation of an entire untrusted document (including
+  unvisited subtrees), use `parse_json[Mode.strict]` or `from_json`.
 
 Credits:
 - On-Demand Stage-1 streaming cursor & fast-skip design inspired by
@@ -13,10 +21,11 @@ Credits:
 - RFC 6901 JSON Pointer syntax & `~0`/`~1` unescaping per IETF RFC 6901.
 """
 
-from std.collections import ImmSpan, List, Span
+from std.collections import Array, ImmSpan, List, Span
 from std.memory import ImmPointer, Pointer
 
 from ..error import JsonError
+from ..limits import DEFAULT_MAX_DEPTH, ParseLimits
 from ..mode import Mode
 from ..padded import PaddedJson
 from ..result import Result
@@ -26,6 +35,7 @@ from .key_index import _bytes_equal
 from .lexer import is_valid_utf8_fast, is_ws, scan_number
 from .node import NodeFlags
 from .reader import (
+    _make_parse_error,
     _match_false,
     _match_null,
     _match_true,
@@ -33,6 +43,97 @@ from .reader import (
     _validate_string_escapes,
 )
 from .stage1 import build_stage1_index, build_stage1_into
+
+comptime _CURSOR_STACK_BITS: Int = 512
+
+
+@inline(.always)
+def _cursor_skip_container(
+    data: ImmSpan[Byte, _],
+    positions: ImmSpan[UInt32, _],
+    start_ti: Int,
+    open_byte: Byte,
+    max_depth: Int,
+) raises JsonError -> Int:
+    """Skip tokens until the container opened by `open_byte` (`{` or `[`) closes.
+
+    Validates exact `{}`/`[]` nesting via a 64-byte inline stack bitset (zero
+    heap allocations up to depth 512, spilling to `List[UInt64]` only when
+    `max_depth > 512`) and enforces `max_depth`.
+    """
+    var n_toks = len(positions)
+    var ptr = data.unsafe_ptr()
+    var pos_ptr = positions.unsafe_ptr()
+    var limit = max_depth if max_depth > 0 else DEFAULT_MAX_DEPTH
+
+    var bits = Array[UInt64, 8](fill=UInt64(0))
+    var overflow = List[UInt64]()
+    if open_byte == Byte(ord("{")):
+        bits[0] = UInt64(1)
+    var depth = 1
+    var ti = start_ti
+
+    while ti < n_toks and depth > 0:
+        var tok_pos = Int(pos_ptr[unsafe_offset=ti])
+        var c = ptr[unsafe_offset=tok_pos]
+        if c == Byte(ord('"')):
+            if ti + 1 >= n_toks:
+                raise _make_parse_error(
+                    data, tok_pos, "Unterminated JSON string."
+                )
+            ti += 2
+            continue
+        if c == Byte(ord("{")) or c == Byte(ord("[")):
+            if depth >= limit:
+                raise _make_parse_error(
+                    data, tok_pos, "Maximum nesting depth exceeded.", .max_depth
+                )
+            var is_obj = c == Byte(ord("{"))
+            if depth < _CURSOR_STACK_BITS:
+                var word_idx = depth >> 6
+                var mask = UInt64(1) << UInt64(depth & 63)
+                if is_obj:
+                    bits[word_idx] |= mask
+                else:
+                    bits[word_idx] &= ~mask
+            else:
+                var ov_bit = depth - _CURSOR_STACK_BITS
+                var ov_word = ov_bit >> 6
+                while len(overflow) <= ov_word:
+                    overflow.append(UInt64(0))
+                var mask = UInt64(1) << UInt64(ov_bit & 63)
+                if is_obj:
+                    overflow[ov_word] |= mask
+                else:
+                    overflow[ov_word] &= ~mask
+            depth += 1
+        elif c == Byte(ord("}")) or c == Byte(ord("]")):
+            var idx = depth - 1
+            var expected_obj: Bool
+            if idx < _CURSOR_STACK_BITS:
+                expected_obj = (
+                    (bits[idx >> 6] >> UInt64(idx & 63)) & UInt64(1)
+                ) != 0
+            else:
+                var ov_bit = idx - _CURSOR_STACK_BITS
+                expected_obj = (
+                    (overflow[ov_bit >> 6] >> UInt64(ov_bit & 63)) & UInt64(1)
+                ) != 0
+            var is_close_obj = c == Byte(ord("}"))
+            if is_close_obj != expected_obj:
+                raise _make_parse_error(
+                    data,
+                    tok_pos,
+                    "Mismatched closing bracket while skipping JSON container.",
+                )
+            depth -= 1
+        ti += 1
+
+    if depth != 0:
+        raise _make_parse_error(
+            data, len(data), "Unclosed JSON container while skipping value."
+        )
+    return ti
 
 
 @inline(.always)
@@ -107,6 +208,7 @@ struct JsonCursor[origin: ImmOrigin, mode: Mode = Mode.strict](Movable):
     var _backslashes: List[UInt32]
     var _ti: Int
     var _bs_cursor: Int
+    var _max_depth: Int
 
     def __init__(
         out self,
@@ -114,12 +216,14 @@ struct JsonCursor[origin: ImmOrigin, mode: Mode = Mode.strict](Movable):
         var positions: List[UInt32],
         var backslashes: List[UInt32],
         ti: Int = 0,
+        max_depth: Int = DEFAULT_MAX_DEPTH,
     ) __accesses(none Self.origin):
         self._data = data
         self._positions = positions^
         self._backslashes = backslashes^
         self._ti = ti
         self._bs_cursor = 0
+        self._max_depth = max_depth if max_depth > 0 else DEFAULT_MAX_DEPTH
 
     @inline(.always)
     def save(self) -> Int __accesses(none Self.origin):
@@ -210,7 +314,7 @@ struct JsonCursor[origin: ImmOrigin, mode: Mode = Mode.strict](Movable):
 
     @inline(.always)
     def skip_value(mut self) raises JsonError:
-        """Skip the current JSON value in O(structural tokens), touching no skipped payloads.
+        """Skip the current JSON value in O(tokens), checking bracket balance and `max_depth`.
         """
         var n_toks = len(self._positions)
         if self._ti >= n_toks:
@@ -226,23 +330,18 @@ struct JsonCursor[origin: ImmOrigin, mode: Mode = Mode.strict](Movable):
             self._ti += 2
             return
         if b == Byte(ord("{")) or b == Byte(ord("[")):
-            var depth = 1
-            var ti = self._ti + 1
-            while ti < n_toks and depth > 0:
-                var c = ptr[unsafe_offset=Int(pos_ptr[unsafe_offset=ti])]
-                if c == Byte(ord('"')):
-                    ti += 2
-                    continue
-                if c == Byte(ord("{")) or c == Byte(ord("[")):
-                    depth += 1
-                elif c == Byte(ord("}")) or c == Byte(ord("]")):
-                    depth -= 1
-                ti += 1
-            if depth != 0:
-                raise JsonError.syntax(
-                    "Unclosed JSON container while skipping value."
-                )
-            self._ti = ti
+            self._ti = _cursor_skip_container(
+                self._data,
+                ImmSpan(
+                    unsafe_ptr=self._positions.unsafe_ptr().unsafe_mut_cast[
+                        False
+                    ](),
+                    length=n_toks,
+                ),
+                self._ti + 1,
+                b,
+                self._max_depth,
+            )
             return
         # Scalar literal or number occupies a single structural token.
         self._ti += 1
@@ -251,30 +350,35 @@ struct JsonCursor[origin: ImmOrigin, mode: Mode = Mode.strict](Movable):
     def skip_rest_of_object(mut self) raises JsonError:
         """Skip any remaining fields of the current open object and consume its closing `}`.
         """
-        var n_toks = len(self._positions)
-        var ptr = self._data.unsafe_ptr()
-        var pos_ptr = self._positions.unsafe_ptr()
-        var depth = 1
-        var ti = self._ti
-        while ti < n_toks and depth > 0:
-            var c = ptr[unsafe_offset=Int(pos_ptr[unsafe_offset=ti])]
-            if c == Byte(ord('"')):
-                ti += 2
-                continue
-            if c == Byte(ord("{")) or c == Byte(ord("[")):
-                depth += 1
-            elif c == Byte(ord("}")) or c == Byte(ord("]")):
-                depth -= 1
-            ti += 1
-        if depth != 0:
-            raise JsonError.syntax("Unclosed JSON object.")
-        self._ti = ti
+        self._ti = _cursor_skip_container(
+            self._data,
+            ImmSpan(
+                unsafe_ptr=self._positions.unsafe_ptr().unsafe_mut_cast[
+                    False
+                ](),
+                length=len(self._positions),
+            ),
+            self._ti,
+            Byte(ord("{")),
+            self._max_depth,
+        )
 
     @inline(.always)
     def skip_rest_of_array(mut self) raises JsonError:
         """Skip any remaining elements of the current open array and consume its closing `]`.
         """
-        self.skip_rest_of_object()
+        self._ti = _cursor_skip_container(
+            self._data,
+            ImmSpan(
+                unsafe_ptr=self._positions.unsafe_ptr().unsafe_mut_cast[
+                    False
+                ](),
+                length=len(self._positions),
+            ),
+            self._ti,
+            Byte(ord("[")),
+            self._max_depth,
+        )
 
     @inline(.always)
     def enter_object(mut self) raises JsonError -> Bool:
@@ -488,7 +592,13 @@ struct JsonCursor[origin: ImmOrigin, mode: Mode = Mode.strict](Movable):
             )
 
         var pos = 1
+        var depth = 0
         while True:
+            depth += 1
+            if depth > self._max_depth:
+                raise JsonError.max_depth(
+                    "JSON Pointer nesting depth exceeds max_depth limit."
+                )
             var seg_start = pos
             while pos < n and pptr[unsafe_offset=pos] != Byte(ord("/")):
                 pos += 1
@@ -745,19 +855,52 @@ struct JsonCursor[origin: ImmOrigin, mode: Mode = Mode.strict](Movable):
 
 def try_open_cursor[
     mode: Mode = .strict
-](data: ImmSpan[Byte, _]) -> Result[JsonCursor[data.origin, mode]]:
-    """Build a Stage-1 structural index and return an On-Demand `JsonCursor`."""
+](
+    data: ImmSpan[Byte, _],
+    *,
+    limits: ParseLimits = ParseLimits(),
+) -> Result[
+    JsonCursor[data.origin, mode]
+]:
+    """Build a Stage-1 structural index and return an On-Demand `JsonCursor`.
+
+    See module docs for On-Demand validation semantics (`skip_value` validates
+    container bracket matching and `limits.max_depth`, while scalar validation
+    inside skipped subtrees is deferred).
+    """
+    var n = len(data)
+    var max_bytes = limits.effective_max_bytes()
+    if n > max_bytes:
+        return .err(
+            JsonError.limit_exceeded(
+                t"JSON input size {n} exceeds limit of {max_bytes} bytes."
+            )
+        )
     comptime strict = mode != Mode.trusted
+    var max_tokens = limits.effective_stage1_max_tokens()
     var s1 = build_stage1_index[
         check_ctrl=strict, track_backslashes=True, validate_utf8=strict
-    ](data.unsafe_ptr(), len(data))
+    ](data.unsafe_ptr(), n, max_tokens=max_tokens)
+    if s1.token_limit_exceeded:
+        return .err(
+            JsonError.limit_exceeded(
+                t"JSON structural token limit exceeded for"
+                t" max_nodes={limits.max_nodes}."
+            )
+        )
     if s1.unclosed_string:
-        return .err(JsonError.syntax("JSON cursor error: unterminated string."))
+        return .err(
+            _make_parse_error(
+                data, n, "JSON cursor error: unterminated string."
+            )
+        )
     comptime if strict:
         if s1.has_string_ctrl:
             return .err(
-                JsonError.syntax(
-                    "JSON cursor error: unescaped control character."
+                _make_parse_error(
+                    data,
+                    s1.string_ctrl_offset,
+                    "JSON cursor error: unescaped control character.",
                 )
             )
         if not s1.utf8_valid:
@@ -767,45 +910,68 @@ def try_open_cursor[
                 )
             )
     if len(s1.positions) == 0:
-        return .err(JsonError.syntax("JSON cursor error: empty input."))
+        return .err(
+            _make_parse_error(data, 0, "JSON cursor error: empty input.")
+        )
     var positions, backslashes = s1^.into_parts()
-    return .ok(JsonCursor[data.origin, mode](data, positions^, backslashes^, 0))
+    return .ok(
+        JsonCursor[data.origin, mode](
+            data, positions^, backslashes^, 0, limits.effective_max_depth()
+        )
+    )
 
 
 def try_open_cursor[
     mode: Mode = Mode.strict
-](src: StringSpan) -> Result[JsonCursor[src.origin, mode]]:
+](
+    src: StringSpan,
+    *,
+    limits: ParseLimits = ParseLimits(),
+) -> Result[
+    JsonCursor[src.origin, mode]
+]:
     """Build a Stage-1 structural index from a `StringSpan` and return a `JsonCursor`.
     """
-    return try_open_cursor[mode](src.as_bytes())
+    return try_open_cursor[mode](src.as_bytes(), limits=limits)
 
 
 @inline(.always)
 def open_cursor[
     mode: Mode = .strict
-](data: ImmSpan[Byte, _]) raises JsonError -> JsonCursor[data.origin, mode]:
+](
+    data: ImmSpan[Byte, _],
+    *,
+    limits: ParseLimits = ParseLimits(),
+) raises JsonError -> JsonCursor[data.origin, mode]:
     """Open an On-Demand Stage-1 `JsonCursor` over UTF-8 JSON bytes."""
-    return try_open_cursor[mode](data).take()
+    return try_open_cursor[mode](data, limits=limits).take()
 
 
 @inline(.always)
 def open_cursor[
     mode: Mode = .strict
-](src: StringSpan) raises JsonError -> JsonCursor[src.origin, mode]:
+](
+    src: StringSpan,
+    *,
+    limits: ParseLimits = ParseLimits(),
+) raises JsonError -> JsonCursor[src.origin, mode]:
     """Open an On-Demand Stage-1 `JsonCursor` over a JSON `StringSpan`."""
-    return try_open_cursor[mode](src.as_bytes()).take()
+    return try_open_cursor[mode](src.as_bytes(), limits=limits).take()
 
 
 def query_pointer[
     mode: Mode = .strict
-](data: ImmSpan[Byte, _], pointer: StringSpan) raises JsonError -> JsonCursor[
-    data.origin, mode
-]:
+](
+    data: ImmSpan[Byte, _],
+    pointer: StringSpan,
+    *,
+    limits: ParseLimits = ParseLimits(),
+) raises JsonError -> JsonCursor[data.origin, mode]:
     """Open a `JsonCursor` and position it directly at the RFC 6901 `pointer`.
 
     Raises if the JSON is malformed or the pointer path does not exist.
     """
-    var cur = open_cursor[mode](data)
+    var cur = open_cursor[mode](data, limits=limits)
     if not cur.at_pointer(pointer):
         raise JsonError.pointer_not_found(
             t"JSON Pointer path not found: '{pointer}'."
@@ -815,31 +981,42 @@ def query_pointer[
 
 def query_pointer[
     mode: Mode = .strict
-](src: StringSpan, pointer: StringSpan) raises JsonError -> JsonCursor[
-    src.origin, mode
-]:
+](
+    src: StringSpan,
+    pointer: StringSpan,
+    *,
+    limits: ParseLimits = ParseLimits(),
+) raises JsonError -> JsonCursor[src.origin, mode]:
     """Open a `JsonCursor` over `src` and position it directly at `pointer`."""
-    return query_pointer[mode](src.as_bytes(), pointer)
+    return query_pointer[mode](src.as_bytes(), pointer, limits=limits)
 
 
 def try_query_pointer[
     mode: Mode = .strict
-](data: ImmSpan[Byte, _], pointer: StringSpan) -> Result[
-    JsonCursor[data.origin, mode]
-]:
+](
+    data: ImmSpan[Byte, _],
+    pointer: StringSpan,
+    *,
+    limits: ParseLimits = ParseLimits(),
+) -> Result[JsonCursor[data.origin, mode]]:
     """Non-raising `query_pointer` returning `Result[JsonCursor]`."""
     try:
-        return .ok(query_pointer[mode](data, pointer))
+        return .ok(query_pointer[mode](data, pointer, limits=limits))
     except err:
         return .err(err^)
 
 
 def try_query_pointer[
     mode: Mode = Mode.strict
-](src: StringSpan, pointer: StringSpan) -> Result[JsonCursor[src.origin, mode]]:
+](
+    src: StringSpan,
+    pointer: StringSpan,
+    *,
+    limits: ParseLimits = ParseLimits(),
+) -> Result[JsonCursor[src.origin, mode]]:
     """Non-raising `query_pointer` over `StringSpan` returning `Result[JsonCursor]`.
     """
-    return try_query_pointer[mode](src.as_bytes(), pointer)
+    return try_query_pointer[mode](src.as_bytes(), pointer, limits=limits)
 
 
 # --- Zero-Allocation Reusable `CursorParser` & Borrowed `CursorView` ---
@@ -860,6 +1037,7 @@ struct CursorView[
     var _backslashes: ImmSpan[UInt32, Self.idx_origin]
     var _ti: Int
     var _bs_cursor: Int
+    var _max_depth: Int
 
     @inline(.always)
     def __init__(
@@ -868,12 +1046,14 @@ struct CursorView[
         positions: ImmSpan[UInt32, Self.idx_origin],
         backslashes: ImmSpan[UInt32, Self.idx_origin],
         ti: Int = 0,
+        max_depth: Int = DEFAULT_MAX_DEPTH,
     ) __accesses(none Self.data_origin, none Self.idx_origin):
         self._data = data
         self._positions = positions
         self._backslashes = backslashes
         self._ti = ti
         self._bs_cursor = 0
+        self._max_depth = max_depth if max_depth > 0 else DEFAULT_MAX_DEPTH
 
     @inline(.always)
     def save(
@@ -978,50 +1158,35 @@ struct CursorView[
             self._ti += 2
             return
         if b == Byte(ord("{")) or b == Byte(ord("[")):
-            var depth = 1
-            var ti = self._ti + 1
-            while ti < n_toks and depth > 0:
-                var c = ptr[unsafe_offset=Int(pos_ptr[unsafe_offset=ti])]
-                if c == Byte(ord('"')):
-                    ti += 2
-                    continue
-                if c == Byte(ord("{")) or c == Byte(ord("[")):
-                    depth += 1
-                elif c == Byte(ord("}")) or c == Byte(ord("]")):
-                    depth -= 1
-                ti += 1
-            if depth != 0:
-                raise JsonError.syntax(
-                    "Unclosed JSON container while skipping value."
-                )
-            self._ti = ti
+            self._ti = _cursor_skip_container(
+                self._data,
+                self._positions,
+                self._ti + 1,
+                b,
+                self._max_depth,
+            )
             return
         self._ti += 1
 
     @inline(.always)
     def skip_rest_of_object(mut self) raises JsonError:
-        var n_toks = len(self._positions)
-        var ptr = self._data.unsafe_ptr()
-        var pos_ptr = self._positions.unsafe_ptr()
-        var depth = 1
-        var ti = self._ti
-        while ti < n_toks and depth > 0:
-            var c = ptr[unsafe_offset=Int(pos_ptr[unsafe_offset=ti])]
-            if c == Byte(ord('"')):
-                ti += 2
-                continue
-            if c == Byte(ord("{")) or c == Byte(ord("[")):
-                depth += 1
-            elif c == Byte(ord("}")) or c == Byte(ord("]")):
-                depth -= 1
-            ti += 1
-        if depth != 0:
-            raise JsonError.syntax("Unclosed JSON object.")
-        self._ti = ti
+        self._ti = _cursor_skip_container(
+            self._data,
+            self._positions,
+            self._ti,
+            Byte(ord("{")),
+            self._max_depth,
+        )
 
     @inline(.always)
     def skip_rest_of_array(mut self) raises JsonError:
-        self.skip_rest_of_object()
+        self._ti = _cursor_skip_container(
+            self._data,
+            self._positions,
+            self._ti,
+            Byte(ord("[")),
+            self._max_depth,
+        )
 
     @inline(.always)
     def enter_object(mut self) raises JsonError -> Bool:
@@ -1204,7 +1369,13 @@ struct CursorView[
                 " with '/'."
             )
         var pos = 1
+        var depth = 0
         while True:
+            depth += 1
+            if depth > self._max_depth:
+                raise JsonError.max_depth(
+                    "JSON Pointer nesting depth exceeds max_depth limit."
+                )
             var seg_start = pos
             while pos < n and pptr[unsafe_offset=pos] != Byte(ord("/")):
                 pos += 1
@@ -1462,34 +1633,64 @@ struct CursorParser[mode: Mode = Mode.strict](Movable):
         self._positions = List[UInt32](capacity=capacity)
         self._backslashes = List[UInt32]()
 
-    def _index[padded: Bool](mut self, data: ImmSpan[Byte, _]) raises JsonError:
+    def _index[
+        padded: Bool
+    ](
+        mut self,
+        data: ImmSpan[Byte, _],
+        limits: ParseLimits = ParseLimits(),
+    ) raises JsonError:
+        var n = len(data)
+        var max_bytes = limits.effective_max_bytes()
+        if n > max_bytes:
+            raise JsonError.limit_exceeded(
+                t"JSON input size {n} exceeds limit of {max_bytes} bytes."
+            )
         comptime strict = Self.mode != Mode.trusted
+        var max_tokens = limits.effective_stage1_max_tokens()
         var meta = build_stage1_into[
             check_ctrl=strict,
             track_backslashes=True,
             validate_utf8=strict,
             padded=padded,
-        ](data.unsafe_ptr(), len(data), self._positions, self._backslashes)
+        ](
+            data.unsafe_ptr(),
+            n,
+            self._positions,
+            self._backslashes,
+            max_tokens=max_tokens,
+        )
+        if meta.token_limit_exceeded:
+            raise JsonError.limit_exceeded(
+                t"JSON structural token limit exceeded for"
+                t" max_nodes={limits.max_nodes}."
+            )
         if meta.unclosed_string:
-            raise JsonError.syntax("JSON cursor error: unterminated string.")
+            raise _make_parse_error(
+                data, n, "JSON cursor error: unterminated string."
+            )
         comptime if strict:
             if meta.has_string_ctrl:
-                raise JsonError.syntax(
-                    "JSON cursor error: unescaped control character."
+                raise _make_parse_error(
+                    data,
+                    meta.string_ctrl_offset,
+                    "JSON cursor error: unescaped control character.",
                 )
             if not meta.utf8_valid:
                 raise JsonError.invalid_utf8(
                     "JSON cursor error: input is not valid UTF-8."
                 )
         if len(self._positions) == 0:
-            raise JsonError.syntax("JSON cursor error: empty input.")
+            raise _make_parse_error(data, 0, "JSON cursor error: empty input.")
 
     @inline(.always)
     def _view[
         data_origin: ImmOrigin
-    ](ref self, data: ImmSpan[Byte, data_origin]) -> CursorView[
-        data_origin, ImmOrigin(origin_of(self)), Self.mode
-    ]:
+    ](
+        ref self,
+        data: ImmSpan[Byte, data_origin],
+        max_depth: Int = DEFAULT_MAX_DEPTH,
+    ) -> CursorView[data_origin, ImmOrigin(origin_of(self)), Self.mode]:
         var pos_span = ImmSpan[UInt32, ImmOrigin(origin_of(self))](
             unsafe_ptr=self._positions.unsafe_ptr()
             .unsafe_mut_cast[False]()
@@ -1503,47 +1704,60 @@ struct CursorParser[mode: Mode = Mode.strict](Movable):
             length=len(self._backslashes),
         )
         return CursorView[data_origin, ImmOrigin(origin_of(self)), Self.mode](
-            data, pos_span, bs_span, 0
+            data, pos_span, bs_span, 0, max_depth
         )
 
     def open(
-        mut self, data: ImmSpan[Byte, _]
+        mut self,
+        data: ImmSpan[Byte, _],
+        *,
+        limits: ParseLimits = ParseLimits(),
     ) raises JsonError -> CursorView[
         data.origin, ImmOrigin(origin_of(self)), Self.mode
     ]:
         """Index `data` into the reusable workspace and return a zero-alloc `CursorView`.
         """
-        self._index[False](data)
-        return self._view(data)
+        self._index[False](data, limits)
+        return self._view(data, limits.effective_max_depth())
 
     def open(
-        mut self, src: StringSpan
+        mut self,
+        src: StringSpan,
+        *,
+        limits: ParseLimits = ParseLimits(),
     ) raises JsonError -> CursorView[
         src.origin, ImmOrigin(origin_of(self)), Self.mode
     ]:
         """Index `src` into the reusable workspace and return a zero-alloc `CursorView`.
         """
-        return self.open(src.as_bytes())
+        return self.open(src.as_bytes(), limits=limits)
 
     def open_padded(
-        mut self, ref padded: PaddedJson
+        mut self,
+        ref padded: PaddedJson,
+        *,
+        limits: ParseLimits = ParseLimits(),
     ) raises JsonError -> CursorView[
         ImmOrigin(origin_of(padded)), ImmOrigin(origin_of(self)), Self.mode
     ]:
         """Index a 64B-padded `PaddedJson` buffer with zero tail copy and zero allocations.
         """
         var data = padded.as_bytes()
-        self._index[True](data)
-        return self._view(data)
+        self._index[True](data, limits)
+        return self._view(data, limits.effective_max_depth())
 
     def query_pointer(
-        mut self, data: ImmSpan[Byte, _], pointer: StringSpan
+        mut self,
+        data: ImmSpan[Byte, _],
+        pointer: StringSpan,
+        *,
+        limits: ParseLimits = ParseLimits(),
     ) raises JsonError -> CursorView[
         data.origin, ImmOrigin(origin_of(self)), Self.mode
     ]:
         """Index `data` and position a `CursorView` directly at RFC 6901 `pointer`.
         """
-        var cur = self.open(data)
+        var cur = self.open(data, limits=limits)
         if not cur.at_pointer(pointer):
             raise JsonError.pointer_not_found(
                 t"JSON Pointer path not found: '{pointer}'."
@@ -1551,18 +1765,26 @@ struct CursorParser[mode: Mode = Mode.strict](Movable):
         return cur^
 
     def query_pointer(
-        mut self, src: StringSpan, pointer: StringSpan
+        mut self,
+        src: StringSpan,
+        pointer: StringSpan,
+        *,
+        limits: ParseLimits = ParseLimits(),
     ) raises JsonError -> CursorView[
         src.origin, ImmOrigin(origin_of(self)), Self.mode
     ]:
-        return self.query_pointer(src.as_bytes(), pointer)
+        return self.query_pointer(src.as_bytes(), pointer, limits=limits)
 
     def query_pointer_padded(
-        mut self, ref padded: PaddedJson, pointer: StringSpan
+        mut self,
+        ref padded: PaddedJson,
+        pointer: StringSpan,
+        *,
+        limits: ParseLimits = ParseLimits(),
     ) raises JsonError -> CursorView[
         ImmOrigin(origin_of(padded)), ImmOrigin(origin_of(self)), Self.mode
     ]:
-        var cur = self.open_padded(padded)
+        var cur = self.open_padded(padded, limits=limits)
         if not cur.at_pointer(pointer):
             raise JsonError.pointer_not_found(
                 t"JSON Pointer path not found: '{pointer}'."

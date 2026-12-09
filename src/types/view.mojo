@@ -1,19 +1,26 @@
 """Unified 32-byte `Json` view, typed container views, zero-alloc iterators, and `take[T]()` reflection."""
 
-from std.builtin._enum import __Enum, __Union
-from std.builtin.enum_like import EnumLike
-from std.builtin.rebind import downcast
-from std.builtin.tuple import __TupleLike
-from std.builtin.variadics import TypeList, _MLIR
-from std.collections import Array, Dict, ImmSpan, List, Set, Span
-from std.memory import ImmPointer, MaybeUninit, Pointer
+from std.collections import Array, Dict, ImmSpan, List, MutSpan, Set, Span
+from std.memory import ImmPointer, MaybeUninit, Pointer, unsafe_memcpy
 from std.os import abort
 from std.utils import Variant
+
+from .._compat import (
+    EnumLike,
+    TypeList,
+    _MLIR,
+    __Enum,
+    __TupleLike,
+    __Union,
+    downcast,
+    rebind_var,
+)
 
 from ..error import JsonError, JsonErrorKind
 from ..mode import Mode
 from ..result import Result
 from ..tape.decode import (
+    _decode_string_to_buf_impl,
     decode_float64,
     decode_float64_unchecked,
     decode_int64,
@@ -38,6 +45,7 @@ from .attr import (
     _union_tag,
     _write_field_default,
 )
+from .codec import JsonDecoder, JsonDeserializable
 from .kind import Kind, KindTag, _Kind
 from .reflection import (
     _DictKeyType,
@@ -57,10 +65,11 @@ from .reflection import (
     _wrap_index_error,
     _wrap_key_error,
 )
-from .ser import _write_node_as_json
+from .ser import _write_node_as_json, _write_node_as_json_to_sink
+from .sink import ByteBufferSink
 from .store import _Store
 
-comptime KindPayload[id: Int, o: ImmOrigin, m: Mode] = TypeList.of[
+comptime KindPayload[id: Int, o: ImmOrigin, m: Mode] = TypeList.Of[
     NoneType,
     Bool,
     Int,
@@ -489,6 +498,9 @@ struct Json[
         return self._find_key_idx(key.as_bytes()) != NO_NODE
 
     # --- Fast Unchecked Kind Casts (`val[Kind.integer]`, `val[Kind.str]`, ...) ---
+    # WARNING: These methods call `abort()` on missing or mismatched types.
+    # For untrusted input / web handlers, use the non-trapping `as_*` /
+    # `try_as_*` / `string_span()` / `take[T]()` / `try_take[T]()` APIs below.
 
     @inline(.always)
     def _unchecked_int64(self) -> Int64:
@@ -548,6 +560,12 @@ struct Json[
         id: Int
     ](self, k: _Kind[id]) -> KindPayload[id, Self.origin, Self.mode]:
         """Unchecked fast cast via compile-time `Kind` token (`val[Kind.integer]`, `val[Kind.str]`).
+
+        WARNING: Calls `abort()` (terminating the process) if the value is
+        missing, has a different JSON kind, or (for `Kind.str`) is an escaped
+        lazy string. Do NOT call on unvalidated untrusted input without first
+        checking `kind()`; prefer `as_*()`, `try_as_*()`, `string_span()`, or
+        `take[T]()` / `try_take[T]()`.
         """
         comptime match id:
             case 0:
@@ -616,8 +634,136 @@ struct Json[
     def as_str(
         self,
     ) -> StringSpan[Self.origin] where Self.mode == Mode.eager:
-        """Zero-copy borrowed string span (guaranteed O(1) in `Mode.eager`)."""
+        """Zero-copy borrowed string span in `Mode.eager`.
+
+        WARNING: Calls `abort()` if this view is missing or not a JSON string.
+        Prefer `string_span()` or `try_as_str()` on untrusted input.
+        """
         return self._unchecked_str()
+
+    # --- Non-Trapping Checked Accessors (`as_*` -> `Optional`, `try_as_*` -> `Result`) ---
+
+    @inline(.always)
+    def as_bool(self) -> Optional[Bool]:
+        """Return the boolean value, or `None` if missing or not a JSON boolean.
+        """
+        if self.node_idx == NO_NODE or self._node().kind != NodeKind.boolean:
+            return None
+        return self._node().has_flag(NodeFlags.bool_true)
+
+    @inline(.always)
+    def as_int64(self) -> Optional[Int64]:
+        """Return the signed 64-bit integer, or `None` on mismatch or overflow.
+        """
+        try:
+            return self._take_int64()
+        except:
+            return None
+
+    @inline(.always)
+    def as_uint64(self) -> Optional[UInt64]:
+        """Return the unsigned 64-bit integer, or `None` on mismatch or overflow.
+        """
+        try:
+            return self._take_uint64()
+        except:
+            return None
+
+    @inline(.always)
+    def as_float64(self) -> Optional[Float64]:
+        """Return the numeric value as `Float64`, or `None` on mismatch."""
+        try:
+            return self._take_float64()
+        except:
+            return None
+
+    @inline(.always)
+    def as_string(self) -> Optional[String]:
+        """Return the decoded string, or `None` if missing, non-string, or invalid escape.
+        """
+        try:
+            return self._take_string()
+        except:
+            return None
+
+    @inline(.always)
+    def as_array(self) -> Optional[JsonArray[Self.origin, Self.mode]]:
+        """Return a `JsonArray` view, or `None` if missing or not a JSON array.
+        """
+        if self.node_idx == NO_NODE or self._node().kind != NodeKind.array:
+            return None
+        return JsonArray[Self.origin, Self.mode](self)
+
+    @inline(.always)
+    def as_object(self) -> Optional[JsonObject[Self.origin, Self.mode]]:
+        """Return a `JsonObject` view, or `None` if missing or not a JSON object.
+        """
+        if self.node_idx == NO_NODE or self._node().kind != NodeKind.object:
+            return None
+        return JsonObject[Self.origin, Self.mode](self)
+
+    @inline(.always)
+    def try_as_bool(self) -> Result[Bool]:
+        """Non-trapping `Result[Bool]` accessor."""
+        if self.node_idx == NO_NODE or self._node().kind != NodeKind.boolean:
+            return .err(
+                _format_leaf_error[Self.mode](
+                    self.doc_ptr,
+                    self.nodes_ptr,
+                    self.node_idx,
+                    "Expected JSON boolean.",
+                )
+            )
+        return .ok(self._node().has_flag(NodeFlags.bool_true))
+
+    @inline(.always)
+    def try_as_int64(self) -> Result[Int64]:
+        """Non-trapping `Result[Int64]` accessor."""
+        try:
+            return .ok(self._take_int64())
+        except err:
+            return .err(err^)
+
+    @inline(.always)
+    def try_as_uint64(self) -> Result[UInt64]:
+        """Non-trapping `Result[UInt64]` accessor."""
+        try:
+            return .ok(self._take_uint64())
+        except err:
+            return .err(err^)
+
+    @inline(.always)
+    def try_as_float64(self) -> Result[Float64]:
+        """Non-trapping `Result[Float64]` accessor."""
+        try:
+            return .ok(self._take_float64())
+        except err:
+            return .err(err^)
+
+    @inline(.always)
+    def try_as_string(self) -> Result[String]:
+        """Non-trapping `Result[String]` accessor."""
+        try:
+            return .ok(self._take_string())
+        except err:
+            return .err(err^)
+
+    @inline(.always)
+    def try_as_str(self) -> Result[StringSpan[Self.origin]]:
+        """Non-trapping zero-copy `Result[StringSpan]` accessor."""
+        if case .some(sp) = self.string_span():
+            return .ok(sp)
+        return .err(
+            _format_leaf_error[Self.mode](
+                self.doc_ptr,
+                self.nodes_ptr,
+                self.node_idx,
+                (
+                    "Cannot borrow zero-copy StringSpan (missing, non-string,"
+                    " or escaped lazy string)."
+                ),
+            )
+        )
 
     def write_string_to(self, mut w: Some[Writer]) raises JsonError:
         """Stream decoded string directly to `w` without heap allocation."""
@@ -1114,6 +1260,14 @@ struct Json[
             case _:
                 pass
 
+        comptime if conforms_to(T, JsonDeserializable):
+            var dec = _TapeDecoder[Self.origin, Self.mode](
+                self.doc_ptr, self.nodes_ptr, self.store_ptr, self.node_idx
+            )
+            return rebind_var[T](
+                downcast[T, JsonDeserializable].from_json_decoder(dec)
+            )
+
         comptime if bname == "Optional":
             comptime assert conforms_to(T, EnumLike)
             comptime Case1 = TypeList[
@@ -1481,6 +1635,269 @@ struct Json[
         _write_node_as_json[is_eager](
             self.doc_ptr, self.nodes_ptr, self.node_idx, w, hint
         )
+
+    def write_to_sink[
+        S: ByteBufferSink
+    ](self, mut sink: S, initial_hint: Int = 0):
+        """Serialize this JSON view directly into any `ByteBufferSink` with zero heap allocs (depth <= 64).
+        """
+        comptime is_eager = Self.mode == Mode.eager
+        _write_node_as_json_to_sink[is_eager](
+            self.doc_ptr, self.nodes_ptr, self.node_idx, sink, initial_hint
+        )
+
+
+# --- Flat-Tape `JsonDecoder` Adapter (powers `JsonDeserializable` via `doc.take[T]()`) ---
+
+comptime _TAPE_DEC_INLINE_STACK: Int = 64
+
+
+struct _TapeDecoder[
+    origin: ImmOrigin,
+    mode: Mode = .strict,
+](JsonDecoder, Movable):
+    """`JsonDecoder` implementation over a parsed flat-tape `Json` node."""
+
+    var doc_ptr: ImmPointer[Byte, Self.origin]
+    var nodes_ptr: ImmPointer[Node, Self.origin]
+    var store_ptr: ImmPointer[_Store, Self.origin]
+    var curr_idx: UInt32
+    var _inline_stack: Array[UInt32, _TAPE_DEC_INLINE_STACK]
+    var _spill_stack: List[UInt32]
+    var _stack_len: Int
+
+    @inline(.always)
+    def __init__(
+        out self,
+        doc_ptr: ImmPointer[Byte, Self.origin],
+        nodes_ptr: ImmPointer[Node, Self.origin],
+        store_ptr: ImmPointer[_Store, Self.origin],
+        curr_idx: UInt32,
+    ) __accesses(none Self.origin):
+        self.doc_ptr = doc_ptr
+        self.nodes_ptr = nodes_ptr
+        self.store_ptr = store_ptr
+        self.curr_idx = curr_idx
+        self._inline_stack = Array[UInt32, _TAPE_DEC_INLINE_STACK](
+            uninitialized=True
+        )
+        self._spill_stack = List[UInt32]()
+        self._stack_len = 0
+
+    @inline(.always)
+    def _cur_view(self) -> Json[Self.origin, Self.mode]:
+        return Json[Self.origin, Self.mode](
+            self.doc_ptr, self.nodes_ptr, self.store_ptr, self.curr_idx
+        )
+
+    @inline(.always)
+    def _push_parent(mut self, parent_idx: UInt32):
+        if self._stack_len < _TAPE_DEC_INLINE_STACK:
+            self._inline_stack[self._stack_len] = parent_idx
+        else:
+            self._spill_stack.append(parent_idx)
+        self._stack_len += 1
+
+    @inline(.always)
+    def _pop_parent(mut self) -> UInt32:
+        self._stack_len -= 1
+        if self._stack_len < _TAPE_DEC_INLINE_STACK:
+            return self._inline_stack[self._stack_len]
+        return self._spill_stack.pop()
+
+    @inline(.always)
+    def peek_kind(mut self) raises JsonError -> KindTag:
+        return self._cur_view().kind()
+
+    @inline(.always)
+    def is_null(mut self) raises JsonError -> Bool:
+        return self._cur_view().is_null()
+
+    @inline(.always)
+    def read_null(mut self) raises JsonError:
+        if not self._cur_view().is_null():
+            raise _format_leaf_error[Self.mode](
+                self.doc_ptr,
+                self.nodes_ptr,
+                self.curr_idx,
+                "Expected JSON null.",
+            )
+
+    @inline(.always)
+    def read_bool(mut self) raises JsonError -> Bool:
+        return self._cur_view().take[Bool]()
+
+    @inline(.always)
+    def read_int64(mut self) raises JsonError -> Int64:
+        return self._cur_view()._take_int64()
+
+    @inline(.always)
+    def read_uint64(mut self) raises JsonError -> UInt64:
+        return self._cur_view()._take_uint64()
+
+    @inline(.always)
+    def read_float64(mut self) raises JsonError -> Float64:
+        return self._cur_view()._take_float64()
+
+    @inline(.always)
+    def read_string(mut self) raises JsonError -> String:
+        return self._cur_view()._take_string()
+
+    def read_string_into(
+        mut self, dst: MutSpan[Byte, _]
+    ) raises JsonError -> Int:
+        var v = self._cur_view()
+        if v.node_idx == NO_NODE or v._node().kind != NodeKind.string:
+            raise _format_leaf_error[Self.mode](
+                self.doc_ptr,
+                self.nodes_ptr,
+                self.curr_idx,
+                "Expected JSON string.",
+            )
+        var raw = v._raw_bytes()
+        var dst_cap = len(dst)
+        var has_esc = False if Self.mode == Mode.eager else v._node().has_flag(
+            NodeFlags.has_escape
+        )
+        if not has_esc:
+            var n = len(raw)
+            if n > dst_cap:
+                raise _format_leaf_error[Self.mode](
+                    self.doc_ptr,
+                    self.nodes_ptr,
+                    self.curr_idx,
+                    "JSON string exceeds destination buffer capacity.",
+                    .range_overflow,
+                )
+            if n > 0:
+                unsafe_memcpy(
+                    dest=dst.unsafe_ptr(), src=raw.unsafe_ptr(), count=n
+                )
+            return n
+        if len(raw) <= dst_cap:
+            var err_msg: StaticString = ""
+            var written = _decode_string_to_buf_impl[Self.mode == Mode.trusted](
+                raw, NodeFlags.has_escape, dst.unsafe_ptr(), err_msg
+            )
+            if written < 0:
+                raise _format_leaf_error[Self.mode](
+                    self.doc_ptr,
+                    self.nodes_ptr,
+                    self.curr_idx,
+                    String(err_msg),
+                    .syntax,
+                )
+            return written
+        if len(raw) <= 512:
+            var scratch = Array[Byte, 512](uninitialized=True)
+            var err_msg: StaticString = ""
+            var written = _decode_string_to_buf_impl[Self.mode == Mode.trusted](
+                raw, NodeFlags.has_escape, scratch.unsafe_ptr(), err_msg
+            )
+            if written < 0:
+                raise _format_leaf_error[Self.mode](
+                    self.doc_ptr,
+                    self.nodes_ptr,
+                    self.curr_idx,
+                    String(err_msg),
+                    .syntax,
+                )
+            if written > dst_cap:
+                raise _format_leaf_error[Self.mode](
+                    self.doc_ptr,
+                    self.nodes_ptr,
+                    self.curr_idx,
+                    "JSON string exceeds destination buffer capacity.",
+                    .range_overflow,
+                )
+            if written > 0:
+                unsafe_memcpy(
+                    dest=dst.unsafe_ptr(),
+                    src=scratch.unsafe_ptr(),
+                    count=written,
+                )
+            return written
+        var decoded = v._take_string()
+        var db = decoded.as_bytes()
+        if len(db) > dst_cap:
+            raise _format_leaf_error[Self.mode](
+                self.doc_ptr,
+                self.nodes_ptr,
+                self.curr_idx,
+                "JSON string exceeds destination buffer capacity.",
+                .range_overflow,
+            )
+        if len(db) > 0:
+            unsafe_memcpy(
+                dest=dst.unsafe_ptr(), src=db.unsafe_ptr(), count=len(db)
+            )
+        return len(db)
+
+    @inline(.always)
+    def skip_value(mut self) raises JsonError:
+        pass
+
+    @inline(.always)
+    def enter_object(mut self) raises JsonError -> Bool:
+        if (
+            self.curr_idx == NO_NODE
+            or self.nodes_ptr[unsafe_offset=Int(self.curr_idx)].kind
+            != NodeKind.object
+        ):
+            raise _format_leaf_error[Self.mode](
+                self.doc_ptr,
+                self.nodes_ptr,
+                self.curr_idx,
+                "Expected JSON object.",
+            )
+        var fc = self.nodes_ptr[unsafe_offset=Int(self.curr_idx)].first_child
+        if fc == NO_NODE:
+            return False
+        self._push_parent(self.curr_idx)
+        self.curr_idx = fc
+        return True
+
+    @inline(.always)
+    def read_key(mut self) raises JsonError -> String:
+        return self._cur_view().key()
+
+    @inline(.always)
+    def next_object_field(mut self) raises JsonError -> Bool:
+        var nxt = self.nodes_ptr[unsafe_offset=Int(self.curr_idx)].next_sibling
+        if nxt != NO_NODE:
+            self.curr_idx = nxt
+            return True
+        if self._stack_len > 0:
+            self.curr_idx = self._pop_parent()
+        return False
+
+    @inline(.always)
+    def enter_array(mut self) raises JsonError -> Bool:
+        if (
+            self.curr_idx == NO_NODE
+            or self.nodes_ptr[unsafe_offset=Int(self.curr_idx)].kind
+            != NodeKind.array
+        ):
+            raise _format_leaf_error[Self.mode](
+                self.doc_ptr,
+                self.nodes_ptr,
+                self.curr_idx,
+                "Expected JSON array.",
+            )
+        var fc = self.nodes_ptr[unsafe_offset=Int(self.curr_idx)].first_child
+        if fc == NO_NODE:
+            return False
+        self._push_parent(self.curr_idx)
+        self.curr_idx = fc
+        return True
+
+    @inline(.always)
+    def next_array_element(mut self) raises JsonError -> Bool:
+        return self.next_object_field()
+
+    @inline(.always)
+    def read_value[V: Movable & Deinitable](mut self) raises JsonError -> V:
+        return self._cur_view().take[V]()
 
 
 # --- Typed Container Views ---

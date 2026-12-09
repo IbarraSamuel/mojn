@@ -13,6 +13,7 @@ __enum JsonErrorKind(Equatable, ImplicitlyCopyable, Writable):
     case unknown_field
     case invalid_pointer
     case pointer_not_found
+    case limit_exceeded
     case io
 
     def write_to(self, mut writer: Some[Writer]):
@@ -35,6 +36,8 @@ __enum JsonErrorKind(Equatable, ImplicitlyCopyable, Writable):
                 writer.write("invalid_pointer")
             case .pointer_not_found:
                 writer.write("pointer_not_found")
+            case .limit_exceeded:
+                writer.write("limit_exceeded")
             case .io:
                 writer.write("io")
 
@@ -137,6 +140,13 @@ struct JsonError(Equatable, ImplicitlyCopyable, Writable):
     @inline(.never)
     def pointer_not_found(msg: Some[Writable]) -> Self:
         return Self(msg, kind=.pointer_not_found)
+
+    @staticmethod
+    @inline(.never)
+    def limit_exceeded(
+        msg: Some[Writable], line: Int = 0, column: Int = 0
+    ) -> Self:
+        return Self(msg, kind=.limit_exceeded, line=line, column=column)
 
     @staticmethod
     @inline(.never)

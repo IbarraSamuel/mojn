@@ -15,6 +15,8 @@ from std.memory import ImmPointer, bitcast, pack_bits, unsafe_memcpy
 from std.sys.info import CompilationTarget
 from std.sys.intrinsics import llvm_intrinsic
 
+from .._compat import dynamic_shuffle_16
+
 comptime _SIMD_W: Int = 16
 comptime _U8x16 = SIMD[.uint8, 16]
 comptime _HAS_BYTE_SHUFFLE = (
@@ -215,9 +217,9 @@ def _prev16[n: Int](prev: _U8x16, cur: _U8x16) -> _U8x16:
 def _utf8_check_chunk16(cur: _U8x16, prev: _U8x16, mut err: _U8x16):
     var prev1 = _prev16[1](prev, cur)
     var sc = (
-        _UTF8_B1_HI._dynamic_shuffle(prev1 >> 4)
-        & _UTF8_B1_LO._dynamic_shuffle(prev1 & _U8x16(0x0F))
-        & _UTF8_B2_HI._dynamic_shuffle(cur >> 4)
+        dynamic_shuffle_16(_UTF8_B1_HI, prev1 >> 4)
+        & dynamic_shuffle_16(_UTF8_B1_LO, prev1 & _U8x16(0x0F))
+        & dynamic_shuffle_16(_UTF8_B2_HI, cur >> 4)
     )
     var prev2 = _prev16[2](prev, cur)
     var prev3 = _prev16[3](prev, cur)

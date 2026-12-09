@@ -205,7 +205,14 @@ class CustomBuildHook(BuildHookInterface[BuilderConfig]):
             tmp_path = Path(tmp)
             mojn_mojoc = tmp_path / "mojn.mojoc"
             subprocess.run(
-                [mojo_exe, "precompile", str(src_dir), "-o", str(mojn_mojoc)],
+                [
+                    mojo_exe,
+                    "precompile",
+                    "--Werror",
+                    str(src_dir),
+                    "-o",
+                    str(mojn_mojoc),
+                ],
                 cwd=project_root,
                 env=env,
                 check=True,

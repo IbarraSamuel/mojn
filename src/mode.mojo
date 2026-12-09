@@ -1,7 +1,6 @@
 """Parsing and access modes for `mojn`."""
 
-from std.builtin.enum_like import EnumLike
-from std.builtin.variadics import ParameterList, TypeList
+from ._compat import EnumLike, ParameterList, TypeList
 
 
 struct Mode(EnumLike, Equatable, TrivialRegisterPassable, Writable):
@@ -22,10 +21,10 @@ struct Mode(EnumLike, Equatable, TrivialRegisterPassable, Writable):
     comptime strict = Self(1)
     comptime trusted = Self(2)
 
-    comptime _enum_case_names = ParameterList.of[
+    comptime _enum_case_names = ParameterList.Of[
         "eager".value, "strict".value, "trusted".value
     ].values
-    comptime _enum_case_types = TypeList.splat[3, Tuple[]].values
+    comptime _enum_case_types = TypeList.Splat[3, Tuple[]].values
 
     @inline(.always)
     def _get_enum_discriminant(self) -> Int:

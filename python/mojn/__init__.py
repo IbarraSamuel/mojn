@@ -19,7 +19,7 @@ from . import _mojn
 try:
     __version__ = _pkg_version("mojn")
 except PackageNotFoundError:  # pragma: no cover - direct source tree import
-    __version__ = "0.2.0"
+    __version__ = "0.3.0"
 
 type ParseMode = Literal["strict", "trusted"]
 

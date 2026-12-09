@@ -1,11 +1,16 @@
-"""Read-only, memory-mapped file access for zero-copy JSON file parsing."""
+"""Read-only, memory-mapped file access for zero-copy JSON file parsing.
+
+WARNING: `MappedFile` performs synchronous, blocking POSIX file I/O (`open`,
+`lseek`, `mmap`, `munmap`) and must NOT be called directly on async reactor /
+P-core worker threads.
+"""
 
 from std.collections import ImmSpan
 from std.ffi import c_int, c_size_t, external_call
 from std.memory import ImmPointer, MutPointer, Pointer
 from std.os import PathLike as StdPathLike, SEEK_END
-from std.sys._libc_errno import get_errno
 
+from ._compat import file_raw_fd, get_libc_errno
 from .error import JsonError
 
 comptime _PROT_READ: c_int = 0x1
@@ -30,7 +35,7 @@ struct MappedFile(Movable, Sized):
             if self.length == 0:
                 return
 
-            var fd = file._get_raw_fd()
+            var fd_val = file_raw_fd(file)
             var null_address: Optional[
                 Pointer[NoneType, MutUntrackedOrigin]
             ] = None
@@ -39,14 +44,16 @@ struct MappedFile(Movable, Sized):
                 c_size_t(self.length),
                 _PROT_READ,
                 _MAP_PRIVATE,
-                fd._value,
+                fd_val,
                 Int64(0),
             )
             if address == -1:
-                raise JsonError.io(t"Failed to memory-map file: {get_errno()}")
+                raise JsonError.io(
+                    t"Failed to memory-map file: {get_libc_errno()}"
+                )
             self.address = address
             # Keep the file handle alive until mmap has consumed its descriptor.
-            if file._get_raw_fd()._value != fd._value:
+            if file_raw_fd(file) != fd_val:
                 raise JsonError.io(
                     "File descriptor changed while mapping file."
                 )
@@ -93,7 +100,7 @@ struct MappedFile(Movable, Sized):
             c_size_t(self.length),
         )
         if result < 0:
-            raise JsonError.io(t"Failed to unmap file: {get_errno()}")
+            raise JsonError.io(t"Failed to unmap file: {get_libc_errno()}")
 
         self.address = 0
         self.length = 0

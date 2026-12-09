@@ -1,8 +1,8 @@
 """Linear `Result` union and register-passable `ScalarResult` helper."""
 
-from std.memory import forget_deinit
 from std.os import abort
 
+from ._compat import forget_deinit
 from .error import JsonError
 
 

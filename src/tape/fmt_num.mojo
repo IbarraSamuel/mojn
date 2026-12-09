@@ -10,12 +10,12 @@ Credits:
   BSL-1.0) via Mojo stdlib's `std.builtin._format_float._to_decimal`.
 """
 
-from std.builtin._format_float import _to_decimal, cache_f64
-from std.builtin.globals import global_constant
 from std.collections import Array
 from std.math import isinf, isnan
 from std.memory import ImmPointer, MutPointer, unsafe_memcpy
 from std.utils.numerics import FPUtils
+
+from .._compat import dragonbox_cache_f64, global_constant, to_decimal
 
 comptime _DIGIT_PAIRS: StaticString = (
     "00010203040506070809"
@@ -208,7 +208,7 @@ def _to_decimal_f64_fast(mut sig: UInt64, mut exp: Int):
     """
     var two_fc = sig << 1
     var binary_exp = exp
-    ref table = global_constant[cache_f64]()
+    ref table = global_constant[dragonbox_cache_f64]()
 
     if binary_exp != 0:
         binary_exp += -1023 - 52
@@ -231,7 +231,7 @@ def _to_decimal_f64_fast(mut sig: UInt64, mut exp: Int):
             # Delegate rare shorter-interval round-up fallback to stdlib exact impl.
             var orig_sig = UInt64(0)
             var orig_exp = exp
-            _to_decimal[.float64](orig_sig, orig_exp)
+            to_decimal[.float64](orig_sig, orig_exp)
             sig = orig_sig
             exp = orig_exp
             return
@@ -298,9 +298,11 @@ def format_float[
 ](val: Scalar[dtype], dst: MutPointer[Byte, _]) -> Int where (
     dtype == .float64 or dtype == .float32
 ):
-    """Format `Float64`/`Float32` into `dst` (capacity >= 32) using native UInt128 Dragonbox.
+    """Format `Float64`/`Float32` into `dst` (capacity >= `MAX_FLOAT_BYTES` = 40) using native UInt128 Dragonbox.
 
     Emits shortest round-trip RFC 8259 JSON decimal text (`null` for NaN/Inf).
+    Callers MUST provide at least `MAX_FLOAT_BYTES` (40) writable bytes to cover
+    worst-case fixed-width 16-byte SIMD digit copies (up to 34 bytes touched).
     """
     if isinf(val) or isnan(val):
         dst[unsafe_offset=0] = Byte(ord("n"))
@@ -329,7 +331,7 @@ def format_float[
         sig_u64 = UInt64(sig)
         _to_decimal_f64_fast(sig_u64, exp)
     else:
-        _to_decimal[dtype](sig, exp)
+        to_decimal[dtype](sig, exp)
         sig_u64 = UInt64(sig)
 
     # Convert decimal significand `sig_u64` into ASCII digits using 8-digit UInt32 chunks.

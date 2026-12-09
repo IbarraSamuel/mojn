@@ -1,13 +1,22 @@
 """Internal struct, tuple, array, union, variant, and cold-path error helpers."""
 
-from std.builtin._enum import __Enum, __Union, __UnionStorage
-from std.builtin.enum_like import EnumLike
-from std.builtin.rebind import downcast
-from std.builtin.tuple import __TupleLike
-from std.builtin.variadics import TypeList, _MLIR
 from std.collections import Array, ImmSpan
 from std.memory import ImmPointer, MaybeUninit, MutPointer, Pointer
 from std.utils import Variant
+
+from .._compat import (
+    DictEntryType,
+    DictKeyType,
+    DictValType,
+    EnumLike,
+    TypeList,
+    _MLIR,
+    __Enum,
+    __TupleLike,
+    __Union,
+    downcast,
+    init_union_from_case_tuple,
+)
 
 from ..error import JsonError, JsonErrorKind
 from ..mode import Mode
@@ -48,17 +57,9 @@ comptime _IsFieldlessEnum[T: AnyType]: Bool = (
     ) else False
 )
 
-comptime _DictEntryType[DictT: Iterable] = downcast[
-    reflect[DictT.IteratorType[origin_of()]].field_at[0].T, Iterator
-].Element
-
-comptime _DictKeyType[DictT: Iterable] = reflect[
-    _DictEntryType[DictT]
-].field_at[1].T
-
-comptime _DictValType[DictT: Iterable] = reflect[
-    _DictEntryType[DictT]
-].field_at[2].T
+comptime _DictEntryType[DictT: Iterable] = DictEntryType[DictT]
+comptime _DictKeyType[DictT: Iterable] = DictKeyType[DictT]
+comptime _DictValType[DictT: Iterable] = DictValType[DictT]
 
 
 trait _VariantConstructible(Movable & Deinitable):
@@ -90,17 +91,7 @@ def _init_union_from_case_tuple[
 ](var case_tuple: TypeList[Trait=AnyType, E._enum_case_types]()[case_idx]) -> E:
     """Construct case `case_idx` of union `E` directly from its `CaseTuple` payload.
     """
-    comptime Storage = __UnionStorage[E._enum_case_types]
-    comptime CaseT = TypeList[Trait=AnyType, E._enum_case_types]()[case_idx]
-    comptime assert conforms_to(CaseT, Movable)
-    var out_uninit = MaybeUninit[E]()
-    var storage_ptr = out_uninit.unsafe_ptr().unsafe_bitcast[Storage]()
-    __get_address_as_uninit_lvalue(storage_ptr._mlir_value) = Storage(
-        unsafe_uninitialized=()
-    )
-    storage_ptr[]._discriminant() = Storage._Discriminant(from_int=case_idx)
-    storage_ptr[].payload_ptr[case_idx]().unsafe_write(case_tuple^)
-    return out_uninit^.unsafe_assume_init()
+    return init_union_from_case_tuple[E, case_idx](case_tuple^)
 
 
 def _destroy_partial_struct[

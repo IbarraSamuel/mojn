@@ -4,7 +4,9 @@ from std.collections import ImmSpan, List
 from std.os import PathLike as StdPathLike
 from std.utils import Variant
 
+from ._compat import rebind_var
 from .error import JsonError
+from .limits import ParseLimits
 from .mmap_file import MappedFile
 from .mode import Mode
 from .padded import PaddedJson
@@ -12,6 +14,7 @@ from .result import Result
 from .tape.reader import parse_tape, parse_tape_with_workspace
 from .types.document import JsonDocument
 from .types.kind import KindTag, _Kind
+from .types.sink import ByteBufferSink
 from .types.store import _Store
 from .types.view import (
     Json,
@@ -28,16 +31,22 @@ def try_parse_json[
     mode: Mode = .strict,
     *,
     index_keys: Bool = True,
-](data: ImmSpan[Byte, _]) -> Result[JsonDocument[mode, data.origin]] where (
-    mode != Mode.eager
-):
+](
+    data: ImmSpan[Byte, _],
+    *,
+    limits: ParseLimits = ParseLimits(),
+    seed: UInt64 = 0,
+) -> Result[JsonDocument[mode, data.origin]] where (mode != Mode.eager):
     """Parse JSON bytes into a lazy `JsonDocument` borrowing `data`, returning `Result`.
 
     Pass `index_keys=False` to skip parse-time `KeyIndex` hashing for maximum
     parse throughput when wide-object random lookups are not needed.
+    Pass `limits` to enforce runtime depth/byte/node limits, and optional
+    `seed` (or `limits.hash_seed`) for deterministic simulation testing.
     """
     comptime strict = mode != Mode.trusted
-    var tape_res = parse_tape[strict, False, index_keys](data)
+    var eff = limits.with_seed(seed)
+    var tape_res = parse_tape[strict, False, index_keys](data, eff)
     if tape_res.is_err():
         return .err(tape_res^.unsafe_take_error())
     var nodes, key_index, _, array_slots, root_idx = (
@@ -51,12 +60,18 @@ def try_parse_json[
     mode: Mode,
     *,
     index_keys: Bool = True,
-](data: ImmSpan[Byte, _]) -> Result[
-    JsonDocument[Mode.eager, ImmUntrackedOrigin]
-] where (mode == Mode.eager):
+](
+    data: ImmSpan[Byte, _],
+    *,
+    limits: ParseLimits = ParseLimits(),
+    seed: UInt64 = 0,
+) -> Result[JsonDocument[Mode.eager, ImmUntrackedOrigin]] where (
+    mode == Mode.eager
+):
     """Parse JSON bytes strictly and materialize an owned `Mode.eager` document in one pass.
     """
-    var tape_res = parse_tape[True, True, index_keys](data)
+    var eff = limits.with_seed(seed)
+    var tape_res = parse_tape[True, True, index_keys](data, eff)
     if tape_res.is_err():
         return .err(tape_res^.unsafe_take_error())
     var nodes, key_index, arena, array_slots, root_idx = (
@@ -74,23 +89,35 @@ def try_parse_json[
     mode: Mode = .strict,
     *,
     index_keys: Bool = True,
-](src: StringSpan) -> Result[JsonDocument[mode, src.origin]] where (
-    mode != Mode.eager
-):
+](
+    src: StringSpan,
+    *,
+    limits: ParseLimits = ParseLimits(),
+    seed: UInt64 = 0,
+) -> Result[JsonDocument[mode, src.origin]] where (mode != Mode.eager):
     """Parse a JSON `StringSpan` into a lazy `JsonDocument` borrowing `src`."""
-    return try_parse_json[mode, index_keys=index_keys](src.as_bytes())
+    return try_parse_json[mode, index_keys=index_keys](
+        src.as_bytes(), limits=limits, seed=seed
+    )
 
 
 def try_parse_json[
     mode: Mode,
     *,
     index_keys: Bool = True,
-](src: StringSpan) -> Result[
-    JsonDocument[Mode.eager, ImmUntrackedOrigin]
-] where (mode == Mode.eager):
+](
+    src: StringSpan,
+    *,
+    limits: ParseLimits = ParseLimits(),
+    seed: UInt64 = 0,
+) -> Result[JsonDocument[Mode.eager, ImmUntrackedOrigin]] where (
+    mode == Mode.eager
+):
     """Parse a JSON `StringSpan` strictly into an owned `Mode.eager` document (works at `comptime`).
     """
-    return try_parse_json[Mode.eager, index_keys=index_keys](src.as_bytes())
+    return try_parse_json[Mode.eager, index_keys=index_keys](
+        src.as_bytes(), limits=limits, seed=seed
+    )
 
 
 @inline(.always)
@@ -98,36 +125,18 @@ def parse_json[
     mode: Mode = .strict,
     *,
     index_keys: Bool = True,
-](data: ImmSpan[Byte, _]) raises JsonError -> JsonDocument[
-    mode, data.origin
-] where (mode != Mode.eager):
-    """Parse RFC 8259 JSON bytes into a lazy `JsonDocument[mode]`."""
-    return try_parse_json[mode, index_keys=index_keys](data).take()
-
-
-@inline(.always)
-def parse_json[
-    mode: Mode,
+](
+    data: ImmSpan[Byte, _],
     *,
-    index_keys: Bool = True,
-](data: ImmSpan[Byte, _]) raises JsonError -> JsonDocument[
-    Mode.eager, ImmUntrackedOrigin
-] where (mode == Mode.eager):
-    """Parse RFC 8259 JSON bytes strictly into an owned `JsonDocument[Mode.eager]`.
-    """
-    return try_parse_json[Mode.eager, index_keys=index_keys](data).take()
-
-
-@inline(.always)
-def parse_json[
-    mode: Mode = .strict,
-    *,
-    index_keys: Bool = True,
-](src: StringSpan) raises JsonError -> JsonDocument[mode, src.origin] where (
+    limits: ParseLimits = ParseLimits(),
+    seed: UInt64 = 0,
+) raises JsonError -> JsonDocument[mode, data.origin] where (
     mode != Mode.eager
 ):
-    """Parse an RFC 8259 JSON string into a lazy `JsonDocument[mode]`."""
-    return try_parse_json[mode, index_keys=index_keys](src.as_bytes()).take()
+    """Parse RFC 8259 JSON bytes into a lazy `JsonDocument[mode]`."""
+    return try_parse_json[mode, index_keys=index_keys](
+        data, limits=limits, seed=seed
+    ).take()
 
 
 @inline(.always)
@@ -135,13 +144,55 @@ def parse_json[
     mode: Mode,
     *,
     index_keys: Bool = True,
-](src: StringSpan) raises JsonError -> JsonDocument[
-    Mode.eager, ImmUntrackedOrigin
-] where (mode == Mode.eager):
+](
+    data: ImmSpan[Byte, _],
+    *,
+    limits: ParseLimits = ParseLimits(),
+    seed: UInt64 = 0,
+) raises JsonError -> JsonDocument[Mode.eager, ImmUntrackedOrigin] where (
+    mode == Mode.eager
+):
+    """Parse RFC 8259 JSON bytes strictly into an owned `JsonDocument[Mode.eager]`.
+    """
+    return try_parse_json[Mode.eager, index_keys=index_keys](
+        data, limits=limits, seed=seed
+    ).take()
+
+
+@inline(.always)
+def parse_json[
+    mode: Mode = .strict,
+    *,
+    index_keys: Bool = True,
+](
+    src: StringSpan,
+    *,
+    limits: ParseLimits = ParseLimits(),
+    seed: UInt64 = 0,
+) raises JsonError -> JsonDocument[mode, src.origin] where (mode != Mode.eager):
+    """Parse an RFC 8259 JSON string into a lazy `JsonDocument[mode]`."""
+    return try_parse_json[mode, index_keys=index_keys](
+        src.as_bytes(), limits=limits, seed=seed
+    ).take()
+
+
+@inline(.always)
+def parse_json[
+    mode: Mode,
+    *,
+    index_keys: Bool = True,
+](
+    src: StringSpan,
+    *,
+    limits: ParseLimits = ParseLimits(),
+    seed: UInt64 = 0,
+) raises JsonError -> JsonDocument[Mode.eager, ImmUntrackedOrigin] where (
+    mode == Mode.eager
+):
     """Parse an RFC 8259 JSON string strictly into an owned `JsonDocument[Mode.eager]`.
     """
     return try_parse_json[Mode.eager, index_keys=index_keys](
-        src.as_bytes()
+        src.as_bytes(), limits=limits, seed=seed
     ).take()
 
 
@@ -164,12 +215,19 @@ struct JsonParser(Movable):
         mode: Mode = .strict,
         *,
         index_keys: Bool = True,
-    ](mut self, data: ImmSpan[Byte, _]) raises JsonError -> JsonDocument[
-        mode, data.origin
-    ] where (mode != Mode.eager):
+    ](
+        mut self,
+        data: ImmSpan[Byte, _],
+        *,
+        limits: ParseLimits = ParseLimits(),
+        seed: UInt64 = 0,
+    ) raises JsonError -> JsonDocument[mode, data.origin] where (
+        mode != Mode.eager
+    ):
         comptime strict = mode != Mode.trusted
+        var eff = limits.with_seed(seed)
         var tape = parse_tape_with_workspace[strict, False, index_keys, False](
-            data, self._positions, self._backslashes
+            data, self._positions, self._backslashes, eff
         ).take()
         var nodes, key_index, _, array_slots, root_idx = tape^.into_parts()
         var store = _Store(key_index^, array_slots^)
@@ -179,11 +237,18 @@ struct JsonParser(Movable):
         mode: Mode,
         *,
         index_keys: Bool = True,
-    ](mut self, data: ImmSpan[Byte, _]) raises JsonError -> JsonDocument[
-        Mode.eager, ImmUntrackedOrigin
-    ] where (mode == Mode.eager):
+    ](
+        mut self,
+        data: ImmSpan[Byte, _],
+        *,
+        limits: ParseLimits = ParseLimits(),
+        seed: UInt64 = 0,
+    ) raises JsonError -> JsonDocument[Mode.eager, ImmUntrackedOrigin] where (
+        mode == Mode.eager
+    ):
+        var eff = limits.with_seed(seed)
         var tape = parse_tape_with_workspace[True, True, index_keys, False](
-            data, self._positions, self._backslashes
+            data, self._positions, self._backslashes, eff
         ).take()
         var nodes, key_index, arena, array_slots, root_idx = tape^.into_parts()
         var store = _Store(key_index^, arena^, array_slots^)
@@ -195,31 +260,56 @@ struct JsonParser(Movable):
         mode: Mode = .strict,
         *,
         index_keys: Bool = True,
-    ](mut self, src: StringSpan) raises JsonError -> JsonDocument[
-        mode, src.origin
-    ] where (mode != Mode.eager):
-        return self.parse[mode, index_keys=index_keys](src.as_bytes())
+    ](
+        mut self,
+        src: StringSpan,
+        *,
+        limits: ParseLimits = ParseLimits(),
+        seed: UInt64 = 0,
+    ) raises JsonError -> JsonDocument[mode, src.origin] where (
+        mode != Mode.eager
+    ):
+        return self.parse[mode, index_keys=index_keys](
+            src.as_bytes(), limits=limits, seed=seed
+        )
 
     def parse[
         mode: Mode,
         *,
         index_keys: Bool = True,
-    ](mut self, src: StringSpan) raises JsonError -> JsonDocument[
-        Mode.eager, ImmUntrackedOrigin
-    ] where (mode == Mode.eager):
-        return self.parse[Mode.eager, index_keys=index_keys](src.as_bytes())
+    ](
+        mut self,
+        src: StringSpan,
+        *,
+        limits: ParseLimits = ParseLimits(),
+        seed: UInt64 = 0,
+    ) raises JsonError -> JsonDocument[Mode.eager, ImmUntrackedOrigin] where (
+        mode == Mode.eager
+    ):
+        return self.parse[Mode.eager, index_keys=index_keys](
+            src.as_bytes(), limits=limits, seed=seed
+        )
 
     def parse_padded[
         mode: Mode = .strict,
         *,
         index_keys: Bool = True,
-    ](mut self, ref padded: PaddedJson) raises JsonError -> JsonDocument[
+    ](
+        mut self,
+        ref padded: PaddedJson,
+        *,
+        limits: ParseLimits = ParseLimits(),
+        seed: UInt64 = 0,
+    ) raises JsonError -> JsonDocument[
         mode, ImmOrigin(origin_of(padded))
-    ] where (mode != Mode.eager):
+    ] where (
+        mode != Mode.eager
+    ):
         comptime strict = mode != Mode.trusted
         var data = padded.as_bytes()
+        var eff = limits.with_seed(seed)
         var tape = parse_tape_with_workspace[strict, False, index_keys, True](
-            data, self._positions, self._backslashes
+            data, self._positions, self._backslashes, eff
         ).take()
         var nodes, key_index, _, array_slots, root_idx = tape^.into_parts()
         var store = _Store(key_index^, array_slots^)
@@ -231,12 +321,19 @@ struct JsonParser(Movable):
         mode: Mode,
         *,
         index_keys: Bool = True,
-    ](mut self, ref padded: PaddedJson) raises JsonError -> JsonDocument[
-        Mode.eager, ImmUntrackedOrigin
-    ] where (mode == Mode.eager):
+    ](
+        mut self,
+        ref padded: PaddedJson,
+        *,
+        limits: ParseLimits = ParseLimits(),
+        seed: UInt64 = 0,
+    ) raises JsonError -> JsonDocument[Mode.eager, ImmUntrackedOrigin] where (
+        mode == Mode.eager
+    ):
         var data = padded.as_bytes()
+        var eff = limits.with_seed(seed)
         var tape = parse_tape_with_workspace[True, True, index_keys, True](
-            data, self._positions, self._backslashes
+            data, self._positions, self._backslashes, eff
         ).take()
         var nodes, key_index, arena, array_slots, root_idx = tape^.into_parts()
         var store = _Store(key_index^, arena^, array_slots^)
@@ -250,6 +347,10 @@ struct JsonFile[mode: Mode = Mode.strict](Boolable, Movable, Sized, Writable):
 
     `doc` is declared before `_file` so the tape drops before the mapping unmaps.
     In `Mode.eager`, the file is unmapped immediately after materialization.
+
+    WARNING: Performs synchronous, blocking POSIX file I/O (`open`/`mmap`/`munmap`).
+    Intended for CLI and batch workloads; do NOT call directly on async reactor /
+    P-core worker threads.
     """
 
     var doc: JsonDocument[Self.mode, ImmUntrackedOrigin]
@@ -364,13 +465,25 @@ struct JsonFile[mode: Mode = Mode.strict](Boolable, Movable, Sized, Writable):
     def write_to(self, mut w: Some[Writer]):
         self.root().write_to(w)
 
+    def write_to_sink[S: ByteBufferSink](self, mut sink: S):
+        self.root().write_to_sink(sink)
+
 
 def parse_json_file[
     mode: Mode = .strict, PathLike: StdPathLike = String
-](path: PathLike) raises JsonError -> JsonFile[mode]:
+](
+    path: PathLike,
+    *,
+    limits: ParseLimits = ParseLimits(),
+    seed: UInt64 = 0,
+) raises JsonError -> JsonFile[mode]:
     """Memory-map and parse a JSON file with zero copy (`Mode.eager` unmaps immediately).
+
+    WARNING: Performs synchronous, blocking POSIX file I/O (`open`/`mmap`/`munmap`).
+    Do NOT call directly on async reactor / P-core worker threads.
     """
     var mf = MappedFile(path)
+    var eff = limits.with_seed(seed)
     # SAFETY: In lazy modes `mf` is moved into `JsonFile._file` and declared
     # after `doc`, so the mapping stays valid for the lifetime of `doc`.
     var raw = ImmSpan[Byte, ImmUntrackedOrigin](
@@ -380,7 +493,7 @@ def parse_json_file[
         length=len(mf),
     )
     comptime if case .eager = mode:
-        var res = parse_tape[True, True](raw)
+        var res = parse_tape[True, True](raw, eff)
         if res.is_err():
             raise res^.unsafe_take_error()
         var nodes, key_index, arena, array_slots, root_idx = (
@@ -397,7 +510,7 @@ def parse_json_file[
         )
     else:
         comptime strict = mode != Mode.trusted
-        var res = parse_tape[strict](raw)
+        var res = parse_tape[strict](raw, eff)
         if res.is_err():
             raise res^.unsafe_take_error()
         var nodes, key_index, _, array_slots, root_idx = (
