@@ -4,7 +4,7 @@ Fast, RFC 8259 compliant flat-tape JSON parser, zero-copy views, and compile-tim
 
 - **RFC 8259 & RFC 3629 UTF-8 compliant** with 64-byte SIMD Stage-1 indexing, fused Keiser-Lemire UTF-8 validation (with automatic scalar fallback on non-AVX2 targets), seeded WyHash + cold-path SipHash-1-3 HashDoS defense, `ParseLimits` runtime bounds, and cold-path `line:col` diagnostics
 - **Zero-copy views, On-Demand cursor & RFC 6901 JSON Pointer** (`open_cursor`, `CursorParser`, `query_pointer`, non-trapping `as_*`/`try_as_*` accessors, plus reusable `JsonParser` and 64B-padded `PaddedJson`)
-- **Zero-boilerplate bidirectional serde & custom codecs** via Mojo compile-time reflection, `@__annotation(json_attr....)`, `ByteBufferSink` (`__extension String`), and `JsonSerializable`/`JsonDeserializable`
+- **Zero-boilerplate bidirectional serde, JSON Schema 2020-12 & custom codecs** via Mojo compile-time reflection, `@__annotation(json_attr....)`, `ByteBufferSink` (`__extension String`), `JsonSerializable`/`JsonDeserializable`, `json_schema[T]`/`write_json_schema[T]`, `JsonSchemaOverride`, and public read-only `mojn.meta` reflection helpers
 - **Zero-tape direct streaming deserializer** (`from_json[T]`) straight into `MaybeUninit[T]` with borrowed `StringSpan` fields, O(1)-stack iterative `skip_value`, and compile-time key matching
 - **Memory-mapped files & `comptime` parsing** out of the box (blocking POSIX file I/O documented for CLI/batch workloads)
 
@@ -24,10 +24,12 @@ Fast, RFC 8259 compliant flat-tape JSON parser, zero-copy views, and compile-tim
   - [Struct Serde & Schema Annotations](#struct-serde--schema-annotations)
   - [Enums, Unions, `OneOf` & Ad-Hoc `Variant`](#enums-unions-oneof--ad-hoc-variant)
   - [Containers, Pretty Printing & Streaming Writers](#containers-pretty-printing--streaming-writers)
+  - [JSON Schema 2020-12, `JsonSchemaOverride` & `mojn.meta`](#json-schema-2020-12-jsonschemaoverride--mojnmeta)
 - [API Reference Summary](#api-reference-summary)
   - [Parsing Modes](#parsing-modes)
   - [Supported Serde Types](#supported-serde-types)
   - [Schema Annotations (`json_attr`)](#schema-annotations-json_attr)
+  - [JSON Schema Emitter & `mojn.meta` Helpers](#json-schema-emitter--mojnmeta-helpers)
 - [Python Package](#python-package)
 - [Benchmarks](#benchmarks)
 - [Development & Testing](#development--testing)
@@ -63,6 +65,8 @@ Fast, RFC 8259 compliant flat-tape JSON parser, zero-copy views, and compile-tim
 - **SIMD-accelerated serialization**: `to_json(v)`, `to_json_pretty(v, indent=2)`, `try_to_json(v)`, `write_json(v, writer)`, `write_json_pretty(v, writer, indent=2)`, and `write_json_string(bytes, writer)` using 16-byte SIMD string scanning and escaping.
 - **Rich type coverage**: Primitives (all signed/unsigned integer widths, floats, `Bool`, `String`, `StaticString`, `StringSpan`, `NoneType`), containers (`Optional`, `List`, `Array`, `Tuple`, `Set`, `Dict[String, V]`), fieldless `__enum`, untagged/internally tagged/adjacently tagged `__union`, reflectable `OneOf[*Ts]`, ad-hoc `Variant` extraction (`val.take[Int, String]()`), and arbitrary user `struct`s with zero boilerplate.
 - **Zero-cost schema annotations (`@__annotation(json_attr....)`)**: `camel_case`, `snake_case`, `kebab_case`, `pascal_case`, `screaming_snake_case`, `screaming_kebab_case`, `rename_all`, `rename`, `alias`, `default`, `default_init`, `skip`, `skip_if_none`, `skip_if_empty`, `deny_unknown_fields`, `flatten`, `tag`, and `content`.
+- **OpenAPI 3.1 / JSON Schema Draft 2020-12 emitter (`v0.3.1`)**: `json_schema[T]` and `write_json_schema[T, S: ByteBufferSink]` emit wire-accurate JSON Schema honoring all `json_attr.*` modifiers, fieldless `__enum`, tagged/untagged `__union` (`oneOf` + OpenAPI 3.1 `discriminator`), `OneOf[*Ts]`, recursive cycle detection (`$defs`/`$ref` with configurable `ref_prefix`), upfront `max_depth` enforcement (`DEFAULT_SCHEMA_MAX_DEPTH = 32`, writing 0 bytes on `JsonErrorKind.max_depth`), custom `JsonSchemaOverride` leaf schemas (`write_raw_to_sink`), and zero steady-state heap allocations on pre-sized `ByteBufferSink`s.
+- **Public read-only `mojn.meta` (`v0.3.1`)**: 21 zero-private-API compile-time metadata helpers for downstream schema registries and web frameworks (`type_rename_all`, `struct_deny_unknown`, `union_tag`, `union_content`, `effective_field_name`, `effective_case_name`, `field_is_required`, `is_fieldless_enum`, `is_json_union`, `is_one_of`, etc.).
 
 ### Flexible Error Handling
 - Raising APIs (`parse_json`, `parse_json_file`, `from_json`, `take`) for ergonomic scripts and services.
@@ -456,6 +460,71 @@ def main() raises:
     write_json_pretty(arr, out, indent=4)
 ```
 
+### JSON Schema 2020-12, `JsonSchemaOverride` & `mojn.meta`
+
+Emit OpenAPI 3.1 / JSON Schema Draft 2020-12 directly from any Mojo type with `json_schema[T]` or zero-allocation `write_json_schema[T, S: ByteBufferSink]`, override leaf schemas on custom codecs with `JsonSchemaOverride` + `write_raw_to_sink`, and inspect `json_attr.*` metadata cleanly via `mojn.meta`:
+
+```mojo
+from mojn import (
+    ByteBufferSink,
+    DEFAULT_SCHEMA_MAX_DEPTH,
+    JsonError,
+    JsonSchemaOverride,
+    OneOf,
+    json_attr,
+    json_schema,
+    write_json_schema,
+    write_raw_to_sink,
+)
+from mojn.meta import (
+    effective_field_name,
+    field_is_required,
+    struct_deny_unknown,
+)
+
+
+struct Base64Blob(Copyable, JsonSchemaOverride, Movable):
+    var raw: String
+
+    @staticmethod
+    def write_json_schema[S: ByteBufferSink](mut sink: S) raises JsonError:
+        write_raw_to_sink(sink, '{"type":"string","contentEncoding":"base64"}')
+
+
+@__annotation(json_attr.camel_case, json_attr.deny_unknown_fields)
+@fieldwise_init
+struct OrderPayload(Copyable, Movable):
+    @__annotation(json_attr.rename("order_code"), json_attr.alias("code"))
+    var serial_code: String
+    var blob_data: Base64Blob
+    var target: OneOf[Int64, String]
+
+    @__annotation(json_attr.default(True))
+    var is_active: Bool
+
+
+def main() raises:
+    # 1. Convenience String schema (with optional `$schema` URI or OpenAPI `ref_prefix`)
+    var schema = json_schema[OrderPayload](include_schema_uri=True)
+    print(schema)
+
+    # 2. Zero-alloc streaming into any `ByteBufferSink` (`String` conforms via `__extension`)
+    var buf = String(capacity_bytes=512)
+    write_json_schema[OrderPayload](
+        buf,
+        max_depth=DEFAULT_SCHEMA_MAX_DEPTH,
+        ref_prefix="#/components/schemas/OrderPayload/$defs/",
+    )
+
+    # 3. Public read-only compile-time metadata via `mojn.meta` (zero private hooks)
+    print(
+        struct_deny_unknown[OrderPayload](),       # True
+        effective_field_name[OrderPayload, 0](),   # order_code
+        effective_field_name[OrderPayload, 1](),   # blobData
+        field_is_required[OrderPayload, 3](),      # False (has default)
+    )
+```
+
 ---
 
 ## API Reference Summary
@@ -494,6 +563,28 @@ def main() raises:
 | `json_attr.flatten` | Field (`struct` or `Dict[String, V]`) | Inline nested struct fields or capture unknown keys into a `Dict` |
 | `json_attr.tag("key")` | `__union` | Use internally tagged representation (`{"key": "case", ...}`) |
 | `json_attr.content("key")` | `__union` (with `tag`) | Use adjacently tagged representation (`{"tag": "case", "key": payload}`) |
+
+### JSON Schema Emitter & `mojn.meta` Helpers
+
+**Top-level `mojn` schema exports (`v0.3.1`):**
+
+| Symbol | Signature / Purpose |
+| :--- | :--- |
+| `DEFAULT_SCHEMA_MAX_DEPTH` | `comptime DEFAULT_SCHEMA_MAX_DEPTH: Int = 32` |
+| `write_json_schema` | `write_json_schema[T: AnyType, S: ByteBufferSink](mut sink: S, max_depth: Int = DEFAULT_SCHEMA_MAX_DEPTH, ref_prefix: StringSpan = "#/$defs/", include_schema_uri: Bool = False) raises JsonError` — upfront cycle & depth scan (writes 0 bytes on `JsonErrorKind.max_depth`; `alloc_spy == 0` on pre-sized sinks) |
+| `json_schema` | `json_schema[T: AnyType](max_depth: Int = DEFAULT_SCHEMA_MAX_DEPTH, ref_prefix: StringSpan = "#/$defs/", include_schema_uri: Bool = False) raises JsonError -> String` |
+| `trait JsonSchemaOverride` | `@staticmethod def write_json_schema[S: ByteBufferSink](mut sink: S) raises JsonError` — custom leaf schema hook for codecs |
+| `write_raw_to_sink` | `write_raw_to_sink[S: ByteBufferSink](mut sink: S, raw: StringSpan)` — zero-alloc raw UTF-8 byte writer for `JsonSchemaOverride` implementations |
+
+**Public read-only `mojn.meta` module (21 compile-time helpers, zero private hooks):**
+
+| Category | Helpers |
+| :--- | :--- |
+| **Type & Union Metadata** | `type_rename_all[T]()`, `struct_deny_unknown[T]()`, `union_tag[E]()`, `union_content[E]()` |
+| **Type Classification** | `is_fieldless_enum[T]()`, `is_json_union[T]()`, `is_one_of[T]()` |
+| **Enum & Union Cases** | `enum_case_count[E]()`, `effective_case_name[E, idx]()` |
+| **Field Names & Aliases** | `field_explicit_rename[T, idx]()`, `effective_field_name[T, idx]()`, `field_alias_count[T, idx]()`, `field_alias_at[T, idx, target_alias]()` |
+| **Field Modifiers & Defaults** | `field_is_skipped[T, idx]()`, `field_is_flattened[T, idx]()`, `field_skip_if_none[T, idx]()`, `field_skip_if_empty[T, idx]()`, `field_has_default_value[T, idx]()`, `field_has_default_init[T, idx]()`, `field_has_default[T, idx]()`, `field_is_required[T, idx]()` |
 
 ---
 
@@ -540,6 +631,7 @@ pixi run tests
 pixi run test-parsing
 pixi run test-views
 pixi run test-serde
+pixi run test-schema
 
 # Run throughput benchmarks
 pixi run bench
