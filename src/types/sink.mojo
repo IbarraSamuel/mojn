@@ -1,6 +1,6 @@
 """Pure-stdlib `ByteBufferSink` trait and localized `__extension String(ByteBufferSink)`."""
 
-from std.memory import MutPointer
+from std.memory import MutPointer, unsafe_memcpy
 
 
 trait ByteBufferSink:
@@ -64,6 +64,22 @@ __extension String(ByteBufferSink):
     @inline(.always)
     def unsafe_advance(mut self, n: Int):
         self.resize(unsafe_uninit_length=self.byte_length() + n)
+
+
+def write_raw_to_sink[S: ByteBufferSink](mut sink: S, raw: StringSpan):
+    """Copy raw UTF-8 bytes directly into any `ByteBufferSink` with zero intermediate buffers.
+
+    Intended for custom `JsonSchemaOverride` implementations writing compact
+    JSON Schema fragments (e.g. `'{"type":"string","contentEncoding":"base64"}'`).
+    """
+    var b = raw.as_bytes()
+    var n = len(b)
+    if n == 0:
+        return
+    if sink.spare_cap() < n:
+        sink.ensure_spare(n)
+    unsafe_memcpy(dest=sink.unsafe_spare_ptr(), src=b.unsafe_ptr(), count=n)
+    sink.unsafe_advance(n)
 
 
 def _is_byte_buffer_sink[T: AnyType]() -> Bool:

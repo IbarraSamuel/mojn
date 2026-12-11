@@ -1,6 +1,6 @@
 [project]
 name = "mojn"
-version = "0.3.0"
+version = "0.3.1"
 description = "Fast, RFC 8259 compliant flat-tape JSON parser, lazy view, and SIMD serializer for Mojo and Python."
 readme = "README.md"
 license = "MIT"

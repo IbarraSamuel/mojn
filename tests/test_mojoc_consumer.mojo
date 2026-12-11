@@ -6,19 +6,31 @@ from std.testing import TestSuite, assert_equal, assert_false, assert_true
 
 from mojn import (
     ByteBufferSink,
+    CaseStyle,
     CursorParser,
     JsonDecoder,
     JsonDeserializable,
     JsonError,
+    JsonSchemaOverride,
     JsonSerializable,
     JsonSerializer,
     Mode,
     ParseLimits,
     from_json,
+    json_attr,
+    json_schema,
     parse_json,
     to_json,
     write_json,
+    write_json_schema,
     write_json_to_sink,
+    write_raw_to_sink,
+)
+from mojn.meta import (
+    effective_field_name,
+    field_is_required,
+    struct_deny_unknown,
+    type_rename_all,
 )
 
 
@@ -57,7 +69,11 @@ struct _ConsumerSink(ByteBufferSink, Movable):
 
 @fieldwise_init
 struct _ConsumerToken(
-    Copyable, Equatable, JsonDeserializable, JsonSerializable
+    Copyable,
+    Equatable,
+    JsonDeserializable,
+    JsonSchemaOverride,
+    JsonSerializable,
 ):
     var value: Int64
 
@@ -68,8 +84,41 @@ struct _ConsumerToken(
     def from_json_decoder(mut dec: Some[JsonDecoder]) raises JsonError -> Self:
         return Self(dec.read_int64() // 2)
 
+    @staticmethod
+    def write_json_schema[S: ByteBufferSink](mut sink: S) raises JsonError:
+        write_raw_to_sink(
+            sink, '{"type":"integer","format":"int64","multipleOf":2}'
+        )
+
     def __eq__(self, other: Self) -> Bool:
         return self.value == other.value
+
+
+@fieldwise_init
+struct _ConsumerInlineStr[N: Int](
+    Copyable, Equatable, JsonSchemaOverride, JsonSerializable
+):
+    var text: String
+
+    def write_json(self, mut out: Some[JsonSerializer]):
+        out.write_str(self.text)
+
+    @staticmethod
+    def write_json_schema[S: ByteBufferSink](mut sink: S) raises JsonError:
+        write_raw_to_sink(sink, '{"type":"string","maxLength":')
+        write_json_to_sink(Self.N, sink)
+        write_raw_to_sink(sink, "}")
+
+    def __eq__(self, other: Self) -> Bool:
+        return self.text == other.text
+
+
+@__annotation(json_attr.camel_case, json_attr.deny_unknown_fields)
+@fieldwise_init
+struct _ConsumerSchemaDto(Copyable):
+    var user_name: _ConsumerInlineStr[32]
+    var api_token: _ConsumerToken
+    var note: Optional[String]
 
 
 @fieldwise_init
@@ -110,6 +159,28 @@ def test_mojoc_consumer_end_to_end() raises:
     var cp = CursorParser[Mode.strict]()
     var cur = cp.query_pointer(s, "/name", limits=ParseLimits.web())
     assert_equal(cur.read_string_span(), "perno")
+
+    # Verify JSON Schema 2020-12, JsonSchemaOverride (incl. parameterized), and mojn.meta across `.mojoc`!
+    var schema_str = json_schema[_ConsumerSchemaDto]()
+    var schema_sink = _ConsumerSink(256)
+    write_json_schema[_ConsumerSchemaDto](schema_sink)
+    assert_equal(String(schema_sink.as_str()), schema_str)
+    var sdoc = parse_json[Mode.strict](schema_str)
+    assert_equal(
+        sdoc["properties"]["userName"]["maxLength"].as_int64().value(),
+        Int64(32),
+    )
+    assert_equal(
+        sdoc["properties"]["apiToken"]["multipleOf"].as_int64().value(),
+        Int64(2),
+    )
+    assert_false(sdoc["additionalProperties"].as_bool().value())
+    assert_equal(len(sdoc["required"]), 2)
+    assert_equal(type_rename_all[_ConsumerSchemaDto]().value(), CaseStyle.camel)
+    assert_true(struct_deny_unknown[_ConsumerSchemaDto]())
+    assert_equal(effective_field_name[_ConsumerSchemaDto, 0](), "userName")
+    assert_true(field_is_required[_ConsumerSchemaDto, 0]())
+    assert_false(field_is_required[_ConsumerSchemaDto, 2]())
 
 
 def main() raises:

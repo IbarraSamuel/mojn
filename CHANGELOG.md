@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.1] - 2026-12-11
+
+### Added
+- **OpenAPI 3.1 / JSON Schema Draft 2020-12 Emitter** (`write_json_schema[T, S: ByteBufferSink]`, `json_schema[T]`, `DEFAULT_SCHEMA_MAX_DEPTH = 32`): emits valid JSON Schema Draft 2020-12 directly through `ByteBufferSink` (`alloc_spy == 0` on pre-sized sinks), honoring all `@__annotation(json_attr.*)` modifiers (`CaseStyle`, `rename`, `alias` via `x-aliases`, `skip`, `skip_if_none`, `skip_if_empty`, `default`, `default_init`, `deny_unknown_fields`, `flatten`), `Optional[T]`, `List`/`Set`/`Array`/`Dict`/`Tuple`, fieldless `__enum`, tagged/internally-tagged/adjacently-tagged/untagged `__union` (`oneOf` + OpenAPI 3.1 `discriminator`), `OneOf[*Ts]`, visited-type cycle detection (`$defs`/`$ref` with configurable `ref_prefix`), and hard `max_depth` enforcement (`JsonErrorKind.max_depth`).
+- **Custom Codec Schema Hook (`trait JsonSchemaOverride`) & `write_raw_to_sink`**: lets custom codec types (such as base64 byte wrappers, fixed-capacity inline strings, or raw JSON containers) emit exact JSON Schema Draft 2020-12 leaf schemas cleanly across `.mojoc` package boundaries.
+- **Public Read-Only `mojn.meta` Module**: exports zero-private-API compile-time metadata query helpers (`type_rename_all`, `struct_deny_unknown`, `union_tag`, `union_content`, `field_explicit_rename`, `effective_field_name`, `enum_case_count`, `effective_case_name`, `field_is_skipped`, `field_is_flattened`, `field_skip_if_none`, `field_skip_if_empty`, `field_has_default_value`, `field_has_default_init`, `field_has_default`, `field_is_required`, `field_alias_count`, `field_alias_at`, `is_fieldless_enum`, `is_json_union`, `is_one_of`).
+
+## [0.3.0] - 2026-12-09
+
+### Added
+- Web hardening & `ParseLimits.web()` (`max_depth`, `max_bytes`, `max_nodes`, `max_string_bytes`, `hash_seed` with lock-free zero-TLS OS CSPRNG `default_hash_seed`).
+- Pure-stdlib `ByteBufferSink` + localized `__extension String(ByteBufferSink)` and `write_json_to_sink` / `write_json_pretty_to_sink` (`alloc_spy == 0` steady state).
+- Custom codec traits (`JsonSerializer`, `JsonSerializable`, `JsonDecoder`, `JsonDeserializable`), isolated `src/_compat/` compiler shim layer, `pixi-build-mojo` packaging, and 3-platform CI (`osx-arm64`, `linux-64`, `linux-aarch64`) with ASan/LSan, TSan, and `alloc_spy` gates.
+
 ## [0.2.0] - 2026-12-03
 
 ### Added
@@ -28,6 +42,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Python CPython extension package (`mojn`) with `json`-compatible `loads`/`load`/`dumps`/`dump`, `dumps_bytes`, `load_file`, `validate`, `query_pointer`, lazy `JsonDocument`/`JsonView`, and typing stubs (`py.typed`, `_mojn.pyi`).
 - Portable Hatchling wheel build hook and GitHub Actions CI/CD pipelines for PyPI Trusted Publishing and GitHub Releases.
 
-[Unreleased]: https://github.com/IbarraSamuel/mojn/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/IbarraSamuel/mojn/compare/v0.3.1...HEAD
+[0.3.1]: https://github.com/IbarraSamuel/mojn/compare/v0.3.0...v0.3.1
+[0.3.0]: https://github.com/IbarraSamuel/mojn/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/IbarraSamuel/mojn/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/IbarraSamuel/mojn/releases/tag/v0.1.0

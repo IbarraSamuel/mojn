@@ -37,6 +37,12 @@ from .types.direct import from_json, try_from_json
 from .types.document import JsonDocument
 from .types.kind import Kind, KindTag, _Kind
 from .types.one_of import OneOf
+from .types.schema import (
+    DEFAULT_SCHEMA_MAX_DEPTH,
+    JsonSchemaOverride,
+    json_schema,
+    write_json_schema,
+)
 from .types.ser import (
     to_json,
     to_json_pretty,
@@ -47,7 +53,7 @@ from .types.ser import (
     write_json_string,
     write_json_to_sink,
 )
-from .types.sink import ByteBufferSink
+from .types.sink import ByteBufferSink, write_raw_to_sink
 from .types.view import (
     Json,
     JsonArray,

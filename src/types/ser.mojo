@@ -218,6 +218,16 @@ struct _JsonBuf[W: AnyType, origin: MutOrigin](JsonSerializer, Movable):
             self.cap = sink.spare_cap()
 
     @inline(.always)
+    def refresh_sink(mut self):
+        """Re-sync cached sink pointer/capacity after external direct writes to `self.out[]`.
+        """
+        comptime if Self._IS_SINK:
+            ref sink = rebind[downcast[Self.W, ByteBufferSink]](self.out[])
+            self.sptr = sink.unsafe_spare_ptr()
+            self.pos = 0
+            self.cap = sink.spare_cap()
+
+    @inline(.always)
     def flush(mut self):
         comptime if Self._IS_SINK:
             if self.pos > 0:

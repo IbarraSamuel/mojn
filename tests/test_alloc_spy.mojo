@@ -15,14 +15,19 @@ from mojn import (
     JsonDecoder,
     JsonDeserializable,
     JsonError,
+    JsonSchemaOverride,
     JsonSerializable,
     JsonSerializer,
     Mode,
+    OneOf,
     ParseLimits,
     from_json,
+    json_attr,
     parse_json,
     write_json,
+    write_json_schema,
     write_json_to_sink,
+    write_raw_to_sink,
 )
 from support.alloc_spy_guard import AllocSpy
 
@@ -77,7 +82,9 @@ struct _ReusableSink(ByteBufferSink, Movable, Writer):
 
 
 @fieldwise_init
-struct _ZeroAllocUuid(Copyable, JsonDeserializable, JsonSerializable):
+struct _ZeroAllocUuid(
+    Copyable, JsonDeserializable, JsonSchemaOverride, JsonSerializable
+):
     var raw: Array[Byte, 36]
 
     def write_json(self, mut out: Some[JsonSerializer]):
@@ -90,6 +97,16 @@ struct _ZeroAllocUuid(Copyable, JsonDeserializable, JsonSerializable):
         if n != 36:
             raise JsonError.type_mismatch("UUID must be 36 bytes.")
         return Self(buf^)
+
+    @staticmethod
+    def write_json_schema[S: ByteBufferSink](mut sink: S) raises JsonError:
+        write_raw_to_sink(sink, '{"type":"string","format":"uuid"}')
+
+
+@fieldwise_init
+struct _ZeroAllocTree(Movable):
+    var label: String
+    var children: List[_ZeroAllocTree]
 
 
 @fieldwise_init
@@ -279,6 +296,38 @@ def test_alloc_spy_zero_reused_cursor_parser() raises:
     if allocs != 0 or thread_allocs != 0:
         spy.dump_recent()
     assert_equal(total_len, 100 * (6 + 10))
+    assert_equal(allocs, UInt64(0))
+    assert_equal(thread_allocs, UInt64(0))
+
+
+def test_alloc_spy_zero_write_json_schema() raises:
+    var spy = AllocSpy()
+    assert_true(spy.active)
+
+    var sink = _ReusableSink(4096)
+
+    # Warmup (acyclic + custom JsonSchemaOverride + cyclic tree)
+    write_json_schema[_ZeroAllocResponse](sink)
+    sink.clear()
+    write_json_schema[_ZeroAllocTree](sink)
+    sink.clear()
+
+    # Measured steady-state loop: 0 heap allocations for BOTH acyclic & cyclic schemas!
+    spy.reset()
+    var total_bytes = 0
+    for _ in range(50):
+        sink.clear()
+        write_json_schema[_ZeroAllocResponse](sink)
+        total_bytes += sink.byte_len()
+        sink.clear()
+        write_json_schema[_ZeroAllocTree](sink)
+        total_bytes += sink.byte_len()
+    var allocs = spy.count()
+    var thread_allocs = spy.thread_count()
+    _ = sink^
+    if allocs != 0 or thread_allocs != 0:
+        spy.dump_recent()
+    assert_true(total_bytes > 0)
     assert_equal(allocs, UInt64(0))
     assert_equal(thread_allocs, UInt64(0))
 

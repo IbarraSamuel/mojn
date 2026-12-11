@@ -1,13 +1,13 @@
 [workspace]
 name = "mojn"
-version = "0.3.0"
+version = "0.3.1"
 channels = ["https://conda.modular.com/max-nightly/", "conda-forge"]
 platforms = ["osx-arm64", "linux-64", "linux-aarch64"]
 preview = ["pixi-build"]
 
 [package]
 name = "mojn"
-version = "0.3.0"
+version = "0.3.1"
 description = "Fast, RFC 8259 compliant flat-tape JSON parser, zero-copy view, and reflection serde library for Mojo."
 license = "MIT"
 license-file = "LICENSE"
@@ -38,6 +38,7 @@ build-alloc-spy = "sh -c 'set -e; if [ \"$(uname -s)\" = \"Darwin\" ]; then clan
 test-parsing = { cmd = "mojo run --Werror -I package tests/test_parsing.mojo", depends-on = ["precompile"] }
 test-views = { cmd = "mojo run --Werror -I package tests/test_views.mojo", depends-on = ["precompile"] }
 test-serde = { cmd = "mojo run --Werror -I package tests/test_serde.mojo", depends-on = ["precompile"] }
+test-schema = { cmd = "mojo run --Werror -I package tests/test_schema.mojo", depends-on = ["precompile"] }
 test-hardening = { cmd = "mojo run --Werror -I package tests/test_hardening.mojo", depends-on = ["precompile"] }
 test-sanitizers-tsan = { cmd = "mojo run --Werror -I package tests/test_sanitizers_tsan.mojo", depends-on = ["precompile"] }
 
@@ -111,13 +112,13 @@ EOF
   fi
 fi
 trap "rm -f /tmp/mojn_asan_bin /tmp/mojn_asan_kgen_shim.c /tmp/mojn_asan_kgen_shim.o" EXIT
-for f in tests/test_parsing.mojo tests/test_views.mojo tests/test_serde.mojo tests/test_hardening.mojo tests/test_sanitizers_tsan.mojo; do
+for f in tests/test_parsing.mojo tests/test_views.mojo tests/test_serde.mojo tests/test_schema.mojo tests/test_hardening.mojo tests/test_sanitizers_tsan.mojo; do
   echo "=== ASan: $f ==="
   mojo build --sanitize address -O1 -I package $ASAN_FLAGS "$f" -o /tmp/mojn_asan_bin
   if [ "$(uname -s)" = "Linux" ]; then
     ASAN_SO="$(ldd /tmp/mojn_asan_bin | grep -oE "/[^[:space:]]*asan[^[:space:]]*" | head -n 1 || true)"
     DETECT_LEAKS=0
-    if [ "$f" = "tests/test_sanitizers_tsan.mojo" ] || [ "$f" = "tests/test_hardening.mojo" ]; then
+    if [ "$f" = "tests/test_sanitizers_tsan.mojo" ] || [ "$f" = "tests/test_hardening.mojo" ] || [ "$f" = "tests/test_schema.mojo" ]; then
       DETECT_LEAKS=1
     fi
     if [ -n "$ASAN_SO" ] && [ -f "$ASAN_SO" ]; then
@@ -245,6 +246,7 @@ tests = { depends-on = [
     "test-parsing",
     "test-views",
     "test-serde",
+    "test-schema",
     "test-hardening",
     "test-sanitizers-tsan",
 ] }
