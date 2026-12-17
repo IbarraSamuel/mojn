@@ -23,7 +23,7 @@ from mojn import (
 
 
 @__annotation(json_attr.kebab_case)
-__enum Role(Copyable, Equatable, Movable, Writable):
+enum Role(Copyable, Equatable, Movable, Writable):
     case super_admin
     case store_staff
 
@@ -77,12 +77,12 @@ struct UnixEndpoint(Copyable, Equatable, Movable, Writable):
 
 
 @__annotation(json_attr.tag("kind"), json_attr.content("payload"))
-__union TaggedEvent(Copyable, Movable):
+union TaggedEvent(Copyable, Movable):
     case ping()
     case connect(TcpEndpoint)
 
 
-__union UntaggedTarget(Copyable, Movable):
+union UntaggedTarget(Copyable, Movable):
     case tcp(TcpEndpoint)
     case unix(UnixEndpoint)
 

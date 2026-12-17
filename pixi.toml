@@ -1,7 +1,7 @@
 [workspace]
 name = "mojn"
 version = "0.3.1"
-channels = ["https://conda.modular.com/max-nightly/", "conda-forge"]
+channels = ["https://conda.modular.com/max/", "conda-forge"]
 platforms = ["osx-arm64", "linux-64", "linux-aarch64"]
 preview = ["pixi-build"]
 
@@ -24,10 +24,10 @@ path = "src"
 extra-args = ["--Werror"]
 
 [package.host-dependencies]
-mojo-compiler = "==1.3.0.dev2026120805"
+mojo-compiler = "==1.3.0"
 
 [dependencies]
-mojo = "==1.3.0.dev2026120805"
+mojo = "==1.3.0"
 
 [tasks]
 precompile = "mkdir -p package && mojo precompile --Werror src/ -o package/mojn.mojoc"
@@ -189,12 +189,12 @@ cat <<EOF > "$TMP_DIR/pixi.toml"
 [workspace]
 name = "mojn-pixi-build-consumer"
 version = "0.1.0"
-channels = ["https://conda.modular.com/max-nightly/", "conda-forge"]
+channels = ["https://conda.modular.com/max/", "conda-forge"]
 platforms = ["osx-arm64", "linux-64", "linux-aarch64"]
 preview = ["pixi-build"]
 
 [dependencies]
-mojo = "==1.3.0.dev2026120805"
+mojo = "==1.3.0"
 mojn = { path = "$REPO_DIR" }
 EOF
 
@@ -226,7 +226,7 @@ assert meta["name"] == "mojn"
 files = meta.get("files", [])
 assert "lib/mojo/mojn.mojoc" in files, f"Missing mojn.mojoc in files: {files}"
 depends = meta.get("depends", [])
-assert any(d.startswith("mojo-compiler ==1.3.0.dev2026120805") for d in depends), f"Expected exact mojo-compiler pin in depends: {depends}"
+assert any(d == "mojo-compiler ==1.3.0" or d.startswith("mojo-compiler ==1.3.0 ") for d in depends), f"Expected exact mojo-compiler ==1.3.0 pin in depends: {depends}"
 forbidden = ("python", "hatchling", "pytest", "uv", "pip", "twine")
 for dep in depends:
     dep_name = dep.split()[0].lower()

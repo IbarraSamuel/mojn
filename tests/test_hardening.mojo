@@ -66,7 +66,7 @@ struct _TestByteSink(ByteBufferSink, Movable):
     def clear(mut self):
         self._len = 0
 
-    def as_str(ref self) -> StringSpan[origin_of(self.buf)]:
+    def as_str(self) -> StringSpan[type_of(Span(self.buf)).origin]:
         return StringSpan(unsafe_from_utf8=Span(self.buf)[0 : self._len])
 
     def ensure_spare(mut self, min_spare: Int):
@@ -104,7 +104,7 @@ struct _TestSinkWriter(ByteBufferSink, Movable, Writer):
         self._len = 0
         self.writer_fallback_calls = 0
 
-    def as_str(ref self) -> StringSpan[origin_of(self.buf)]:
+    def as_str(self) -> StringSpan[type_of(Span(self.buf)).origin]:
         return StringSpan(unsafe_from_utf8=Span(self.buf)[0 : self._len])
 
     def ensure_spare(mut self, min_spare: Int):

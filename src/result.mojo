@@ -45,7 +45,7 @@ struct ScalarResult[T: TrivialRegisterPassable](TrivialRegisterPassable):
         return None
 
 
-__union Result[T: Movable, E: Movable & Writable & Deinitable = JsonError](
+union Result[T: Movable, E: Movable & Writable & Deinitable = JsonError](
     not Deinitable else (
         "Result must be consumed via take(), unwrap_value(), forget(), or"
         " pattern matching"

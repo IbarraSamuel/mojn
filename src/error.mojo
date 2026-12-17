@@ -1,7 +1,7 @@
 """Structured `JsonError` and `JsonErrorKind` raised by `mojn` APIs."""
 
 
-__enum JsonErrorKind(Equatable, ImplicitlyCopyable, Writable):
+enum JsonErrorKind(Equatable, ImplicitlyCopyable, Writable):
     """Categorized error kind carried by `JsonError`."""
 
     case syntax

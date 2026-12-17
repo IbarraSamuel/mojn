@@ -79,7 +79,7 @@ Fast, RFC 8259 compliant flat-tape JSON parser, zero-copy views, and compile-tim
 ### Requirements
 
 - [Pixi](https://pixi.sh) package manager
-- Mojo `1.3.0.dev2026120805` (pinned via the `https://conda.modular.com/max-nightly/` channel; nightly updates are explicit)
+- Mojo `1.3.0` (pinned via the `https://conda.modular.com/max/` channel)
 - Supported platforms: `osx-arm64` (Apple Silicon), `linux-64`, and `linux-aarch64`
 
 ### Option 1: Pixi Git Dependency (Recommended)
@@ -88,12 +88,12 @@ Fast, RFC 8259 compliant flat-tape JSON parser, zero-copy views, and compile-tim
 
 ```toml
 [workspace]
-channels = ["https://conda.modular.com/max-nightly/", "conda-forge"]
+channels = ["https://conda.modular.com/max/", "conda-forge"]
 platforms = ["osx-arm64", "linux-64", "linux-aarch64"]
 preview = ["pixi-build"]
 
 [dependencies]
-mojo = "==1.3.0.dev2026120805"
+mojo = "==1.3.0"
 mojn = { git = "https://github.com/IbarraSamuel/mojn.git", branch = "main" }
 ```
 
@@ -370,7 +370,7 @@ from mojn import OneOf, from_json, json_attr, parse_json, to_json
 
 
 @__annotation(json_attr.kebab_case)
-__enum Role(Copyable, Equatable, Movable, Writable):
+enum Role(Copyable, Equatable, Movable, Writable):
     case super_admin
     case store_staff
 
@@ -388,20 +388,20 @@ struct UnixEndpoint(Copyable, Movable):
 
 # Adjacently tagged union: {"kind":"ping"} or {"kind":"connect","payload":{...}}
 @__annotation(json_attr.tag("kind"), json_attr.content("payload"))
-__union TaggedEvent(Copyable, Movable):
+union TaggedEvent(Copyable, Movable):
     case ping()
     case connect(TcpEndpoint)
 
 
 # Internally tagged union: {"type":"tcp","host":"...","port":80}
 @__annotation(json_attr.tag("type"))
-__union InternalEndpoint(Copyable, Movable):
+union InternalEndpoint(Copyable, Movable):
     case tcp(TcpEndpoint)
     case unix(UnixEndpoint)
 
 
 # Untagged union: matches first compatible variant
-__union UntaggedTarget(Copyable, Movable):
+union UntaggedTarget(Copyable, Movable):
     case tcp(TcpEndpoint)
     case unix(UnixEndpoint)
 
@@ -657,14 +657,14 @@ pixi run test-python
 
 ### Installation
 
-While `mojn` pins Mojo nightly (`1.3.0.dev2026120805`), installing the Python package pulls **`mojo-compiler`** from Modular's nightly wheel index:
+`mojn` pins Mojo `1.3.0` (`mojo-compiler==1.3.0` is available directly on PyPI):
 
 ```bash
 # Install from PyPI with pip
-python -m pip install mojn --extra-index-url https://whl.modular.com/nightly/simple/ --pre
+python -m pip install mojn
 
 # Or install with uv
-uv pip install mojn --extra-index-url https://whl.modular.com/nightly/simple/ --index-strategy unsafe-best-match --prerelease=allow
+uv pip install mojn
 
 # Local development & pytest with uv
 uv sync --no-install-project --group dev --group test

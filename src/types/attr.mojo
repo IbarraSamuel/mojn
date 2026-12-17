@@ -407,7 +407,9 @@ def _effective_field_name[T: AnyType, idx: Int]() -> StaticString:
 def _effective_case_name[E: EnumLike, idx: Int]() -> StaticString:
     """Compute the effective JSON case name for case `idx` of `E` completely at compile time.
     """
-    comptime raw = StaticString(ParameterList[E._enum_case_names]()[idx])
+    comptime raw = StaticString(
+        StringLiteral[ParameterList[E._enum_case_names]()[idx]]()
+    )
     comptime style_opt = _type_rename_all[E]()
     comptime if case .some(style) = style_opt:
         return _convert_case_static[raw, style]()

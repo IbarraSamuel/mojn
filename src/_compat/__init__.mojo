@@ -1,13 +1,12 @@
-"""Isolated Mojo 1.3 nightly compiler and stdlib compatibility layer for `mojn`.
+"""Isolated Mojo 1.3 compiler and stdlib compatibility layer for `mojn`.
 
 Every private Mojo compiler/stdlib hook used by `mojn` is centralized in this
 module so toolchain upgrades require patching only `src/_compat/`.
 """
 
 from std.atomic import Atomic
-from std.builtin._enum import __Enum, __Union, __UnionStorage
+from std.builtin._enum import EnumLike, __Enum, __Union, __UnionStorage
 from std.builtin._format_float import _to_decimal, cache_f64
-from std.builtin.enum_like import EnumLike
 from std.builtin.globals import global_constant
 from std.builtin.rebind import downcast, rebind_var
 from std.builtin.tuple import __TupleLike
@@ -110,13 +109,15 @@ def init_union_from_case_tuple[
 
 
 @inline(.never)
-def _hash_seed_slot() -> MutPointer[Atomic[UInt64], MutUntrackedOrigin]:
+def _hash_seed_slot() -> MutPointer[Atomic[UInt64], MutUnsafeUntrackedOrigin]:
     """Process-wide zero-initialized BSS atomic slot holding the CSPRNG seed."""
-    var raw = Pointer[UInt64, MutUntrackedOrigin](
-        _mlir_value=__mlir_op.`pop.global_alloc`[
+    var raw = Pointer[UInt64, MutUnsafeUntrackedOrigin](
+        kgen_pointer=__mlir_op.`pop.global_alloc`[
             name=_get_kgen_string["_mojn_key_index_hash_seed"](),
             count=Int(1).__mlir_index__(),
-            _type=Pointer[UInt64, MutUntrackedOrigin]._mlir_kgen_pointer_type,
+            _type=Pointer[
+                UInt64, MutUnsafeUntrackedOrigin
+            ]._mlir_kgen_pointer_type,
             alignment=align_of[UInt64]().__mlir_index__(),
             initializer=_ZERO_U64,
         ]()

@@ -44,7 +44,7 @@ struct _ConsumerSink(ByteBufferSink, Movable):
         self.buf.resize(unsafe_uninit_length=self.buf.capacity())
         self._len = 0
 
-    def as_str(ref self) -> StringSpan[origin_of(self.buf)]:
+    def as_str(self) -> StringSpan[type_of(Span(self.buf)).origin]:
         return StringSpan(unsafe_from_utf8=Span(self.buf)[0 : self._len])
 
     def ensure_spare(mut self, min_spare: Int):

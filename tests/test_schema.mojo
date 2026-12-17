@@ -67,7 +67,7 @@ struct _TestSink(ByteBufferSink, Movable):
         self.buf.resize(unsafe_uninit_length=self.buf.capacity())
         self._len = 0
 
-    def as_str(ref self) -> StringSpan[origin_of(self.buf)]:
+    def as_str(self) -> StringSpan[type_of(Span(self.buf)).origin]:
         return StringSpan(unsafe_from_utf8=Span(self.buf)[0 : self._len])
 
     def byte_len(self) -> Int:
@@ -147,13 +147,13 @@ struct _OpaqueCodecNoOverride(Copyable, JsonDeserializable, JsonSerializable):
 
 
 @__annotation(json_attr.kebab_case)
-__enum _Role(Copyable, Equatable, Movable, Writable):
+enum _Role(Copyable, Equatable, Movable, Writable):
     case super_admin
     case store_staff
 
 
 @__annotation(json_attr.screaming_snake_case)
-__enum _Priority(Copyable, Equatable, Movable, Writable):
+enum _Priority(Copyable, Equatable, Movable, Writable):
     case low_prio
     case high_prio
 
@@ -224,7 +224,7 @@ struct _UnixTarget(Copyable, Movable):
 @__annotation(
     json_attr.tag("kind"), json_attr.content("payload"), json_attr.kebab_case
 )
-__union _AdjUnion(Copyable, Movable):
+union _AdjUnion(Copyable, Movable):
     case heart_beat()
     case tcp_connect(_TcpTarget)
     case pair_vals(Int64, String)
@@ -234,12 +234,12 @@ __union _AdjUnion(Copyable, Movable):
 @__annotation(
     json_attr.tag("type"), json_attr.camel_case, json_attr.deny_unknown_fields
 )
-__union _InternalUnion(Copyable, Movable):
+union _InternalUnion(Copyable, Movable):
     case health_ping()
     case tcp_route(_TcpTarget)
 
 
-__union _UntaggedUnion(Copyable, Movable):
+union _UntaggedUnion(Copyable, Movable):
     case empty_mark()
     case tcp(_TcpTarget)
     case pair(Int32, Bool)
@@ -284,7 +284,7 @@ struct _MutualB(Movable):
 
 
 @__annotation(json_attr.tag("op"), json_attr.content("val"))
-__union _RecursiveExpr(Movable):
+union _RecursiveExpr(Movable):
     case lit(Int64)
     case add(List[_RecursiveExpr])
 
@@ -295,7 +295,7 @@ struct _ExprArgs(Movable):
 
 
 @__annotation(json_attr.tag("op"))
-__union _InternalRecExpr(Movable):
+union _InternalRecExpr(Movable):
     case zero()
     case sum(_ExprArgs)
 
