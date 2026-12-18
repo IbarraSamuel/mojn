@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- **Mojo `1.3.0` (`421b1046`) Upgrade:** Switched Pixi packaging to the stable `https://conda.modular.com/max/` channel, pinned `mojo` and `mojo-compiler` to `==1.3.0` across `pixi.toml`, `test-pixi-build`, and `pixi.lock`, and switched Python/uv packaging (`pyproject.toml`, `uv.lock`) and GitHub Actions CI/release workflows to stable PyPI `mojo`/`mojo-compiler==1.3.0` wheels.
+- **Stabilized `enum`/`union` & Mojo `1.3.0` Compatibility:** Migrated all library, test, and documentation declarations to stabilized `enum`/`union` syntax, updated `KGENString` enum case-name conversion and test interior-origin helpers (`--Werror` clean), and updated `src/_compat/` (`EnumLike` from `std.builtin._enum`, `MutUnsafeUntrackedOrigin` and `kgen_pointer=` in `_hash_seed_slot`).
+- **Refreshed Benchmarks & Docs:** Updated `README.md` and `comparisson.md` with fresh quiet-host Apple M1 single-core benchmark measurements on stable Mojo `1.3.0` (`421b1046`).
+
 ## [0.3.1] - 2026-12-11
 
 ### Added

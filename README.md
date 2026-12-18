@@ -63,9 +63,9 @@ Fast, RFC 8259 compliant flat-tape JSON parser, zero-copy views, and compile-tim
 - **Zero-tape direct streaming deserializer**: `from_json[T](src)` / `try_from_json[T](src)` streams JSON directly into `MaybeUninit[T]` without allocating an intermediate tape or hash index (with automatic partial-initialization cleanup on error).
 - **Tape-based deserialization**: `doc.take[T]()` / `doc.try_take[T]()` extracts whole documents or subtrees into typed Mojo values after dynamic inspection.
 - **SIMD-accelerated serialization**: `to_json(v)`, `to_json_pretty(v, indent=2)`, `try_to_json(v)`, `write_json(v, writer)`, `write_json_pretty(v, writer, indent=2)`, and `write_json_string(bytes, writer)` using 16-byte SIMD string scanning and escaping.
-- **Rich type coverage**: Primitives (all signed/unsigned integer widths, floats, `Bool`, `String`, `StaticString`, `StringSpan`, `NoneType`), containers (`Optional`, `List`, `Array`, `Tuple`, `Set`, `Dict[String, V]`), fieldless `__enum`, untagged/internally tagged/adjacently tagged `__union`, reflectable `OneOf[*Ts]`, ad-hoc `Variant` extraction (`val.take[Int, String]()`), and arbitrary user `struct`s with zero boilerplate.
+- **Rich type coverage**: Primitives (all signed/unsigned integer widths, floats, `Bool`, `String`, `StaticString`, `StringSpan`, `NoneType`), containers (`Optional`, `List`, `Array`, `Tuple`, `Set`, `Dict[String, V]`), fieldless `enum`, untagged/internally tagged/adjacently tagged `union`, reflectable `OneOf[*Ts]`, ad-hoc `Variant` extraction (`val.take[Int, String]()`), and arbitrary user `struct`s with zero boilerplate.
 - **Zero-cost schema annotations (`@__annotation(json_attr....)`)**: `camel_case`, `snake_case`, `kebab_case`, `pascal_case`, `screaming_snake_case`, `screaming_kebab_case`, `rename_all`, `rename`, `alias`, `default`, `default_init`, `skip`, `skip_if_none`, `skip_if_empty`, `deny_unknown_fields`, `flatten`, `tag`, and `content`.
-- **OpenAPI 3.1 / JSON Schema Draft 2020-12 emitter (`v0.3.1`)**: `json_schema[T]` and `write_json_schema[T, S: ByteBufferSink]` emit wire-accurate JSON Schema honoring all `json_attr.*` modifiers, fieldless `__enum`, tagged/untagged `__union` (`oneOf` + OpenAPI 3.1 `discriminator`), `OneOf[*Ts]`, recursive cycle detection (`$defs`/`$ref` with configurable `ref_prefix`), upfront `max_depth` enforcement (`DEFAULT_SCHEMA_MAX_DEPTH = 32`, writing 0 bytes on `JsonErrorKind.max_depth`), custom `JsonSchemaOverride` leaf schemas (`write_raw_to_sink`), and zero steady-state heap allocations on pre-sized `ByteBufferSink`s.
+- **OpenAPI 3.1 / JSON Schema Draft 2020-12 emitter (`v0.3.1`)**: `json_schema[T]` and `write_json_schema[T, S: ByteBufferSink]` emit wire-accurate JSON Schema honoring all `json_attr.*` modifiers, fieldless `enum`, tagged/untagged `union` (`oneOf` + OpenAPI 3.1 `discriminator`), `OneOf[*Ts]`, recursive cycle detection (`$defs`/`$ref` with configurable `ref_prefix`), upfront `max_depth` enforcement (`DEFAULT_SCHEMA_MAX_DEPTH = 32`, writing 0 bytes on `JsonErrorKind.max_depth`), custom `JsonSchemaOverride` leaf schemas (`write_raw_to_sink`), and zero steady-state heap allocations on pre-sized `ByteBufferSink`s.
 - **Public read-only `mojn.meta` (`v0.3.1`)**: 21 zero-private-API compile-time metadata helpers for downstream schema registries and web frameworks (`type_rename_all`, `struct_deny_unknown`, `union_tag`, `union_content`, `effective_field_name`, `effective_case_name`, `field_is_required`, `is_fieldless_enum`, `is_json_union`, `is_one_of`, etc.).
 
 ### Flexible Error Handling
@@ -363,7 +363,7 @@ def main() raises:
 
 ### Enums, Unions, `OneOf` & Ad-Hoc `Variant`
 
-`mojn` supports fieldless `__enum`, untagged/internally tagged/adjacently tagged `__union`, `OneOf[*Ts]` struct fields, and ad-hoc `Variant` extraction from `Json` views:
+`mojn` supports fieldless `enum`, untagged/internally tagged/adjacently tagged `union`, `OneOf[*Ts]` struct fields, and ad-hoc `Variant` extraction from `Json` views:
 
 ```mojo
 from mojn import OneOf, from_json, json_attr, parse_json, to_json
@@ -543,15 +543,15 @@ def main() raises:
 | :--- | :--- |
 | **Primitives** | `Bool`, `Int`, `Int64`, `Int32`, `Int16`, `Int8`, `UInt`, `UInt64`, `UInt32`, `UInt16`, `UInt8`, `Float64`, `Float32`, `String`, `StaticString` *(ser)*, `StringSpan` *(ser & `take`)*, `NoneType` |
 | **Containers** | `Optional[T]`, `List[T]`, `Array[T, N]`, `Tuple[...]`, `Set[T]`, `Dict[String, V]` |
-| **Sum / Polymorphic** | Fieldless `__enum`, `__union` (untagged, internally tagged, adjacently tagged), `OneOf[*Ts]`, ad-hoc `val.take[A, B, ...]()` → `Variant[A, B, ...]` |
+| **Sum / Polymorphic** | Fieldless `enum`, `union` (untagged, internally tagged, adjacently tagged), `OneOf[*Ts]`, ad-hoc `val.take[A, B, ...]()` → `Variant[A, B, ...]` |
 | **User Structs** | Any `struct` via compile-time reflection (no custom traits or boilerplate needed) |
 
 ### Schema Annotations (`json_attr`)
 
 | Annotation | Applies To | Description |
 | :--- | :--- | :--- |
-| `json_attr.camel_case`, `snake_case`, `kebab_case`, `pascal_case`, `screaming_snake_case`, `screaming_kebab_case` | `struct`, `__enum`, `__union` | Rename all struct fields or enum/union case names at compile time |
-| `json_attr.rename_all(CaseStyle.xxx)` | `struct`, `__enum`, `__union` | Explicit case style conversion |
+| `json_attr.camel_case`, `snake_case`, `kebab_case`, `pascal_case`, `screaming_snake_case`, `screaming_kebab_case` | `struct`, `enum`, `union` | Rename all struct fields or enum/union case names at compile time |
+| `json_attr.rename_all(CaseStyle.xxx)` | `struct`, `enum`, `union` | Explicit case style conversion |
 | `json_attr.rename("name")` | Field | Override the JSON key name for a single field |
 | `json_attr.alias("alt")` | Field | Accept an alternate JSON key during deserialization (repeatable) |
 | `json_attr.default(val)` | Field | Use `val` when the field is absent in JSON (supports strings, bools, numeric conversions, enums, copyable values) |
@@ -561,8 +561,8 @@ def main() raises:
 | `json_attr.skip_if_empty` | Field (`String`, `Optional`, `List`, `Dict`, `Set`) | Omit field during serialization when empty or `None` |
 | `json_attr.deny_unknown_fields` | `struct` | Reject JSON objects containing unexpected keys |
 | `json_attr.flatten` | Field (`struct` or `Dict[String, V]`) | Inline nested struct fields or capture unknown keys into a `Dict` |
-| `json_attr.tag("key")` | `__union` | Use internally tagged representation (`{"key": "case", ...}`) |
-| `json_attr.content("key")` | `__union` (with `tag`) | Use adjacently tagged representation (`{"tag": "case", "key": payload}`) |
+| `json_attr.tag("key")` | `union` | Use internally tagged representation (`{"key": "case", ...}`) |
+| `json_attr.content("key")` | `union` (with `tag`) | Use adjacently tagged representation (`{"tag": "case", "key": payload}`) |
 
 ### JSON Schema Emitter & `mojn.meta` Helpers
 
@@ -590,20 +590,20 @@ def main() raises:
 
 ## Benchmarks
 
-Single-core throughput measured on **Apple M1** with **Mojo 1.3.0 nightly** (`mojo build -O3`, see [comparisson.md](comparisson.md) for the full cross-language benchmark suite vs. `yyjson`, `simdjson`, `Glaze`, `sonic-rs`, `EmberJson`, `serde_json`, and Python):
+Single-core throughput measured on **Apple M1** (macOS ARM64) with **Mojo 1.3.0** (`421b1046`, `mojo build --Werror -O3`, 3 quiet-host runs on December 18, 2026; see [comparisson.md](comparisson.md) for the full methodology and cross-language comparison vs. `yyjson`, `simdjson`, `Glaze`, `sonic-rs`, `EmberJson`, `serde_json`, and Python):
 
 | Benchmark | Throughput |
 | :--- | ---: |
-| `to_json(List[BenchItem])` (direct-to-`String` SIMD reflection serializer) | **2,750 – 2,850 MB/s** |
-| `to_json(List[WideItem])` (16-field struct serializer) | **2,530 – 2,740 MB/s** |
-| `doc.to_json()` (`twitter.json`, iterative DOM write) | **3,260 – 3,300 MB/s** (`Strict`) / **2,460 – 2,510 MB/s** (`Eager`) |
-| `from_json[List[BenchItem]]` (zero-tape direct reflection, in-order / reversed) | **1,260 – 1,280 MB/s** / **1,135 – 1,165 MB/s** |
-| `from_json[List[WideItemBorrowed]]` (zero-copy `StringSpan` struct fields) | **1,590 – 1,605 MB/s** |
-| `query_pointer` / `CursorParser` (`twitter.json` RFC 6901 pointer) | **3,200 – 3,290 MB/s** (`Strict`) / **3,920 – 4,050 MB/s** (`Trusted`) |
-| `open_cursor` / `CursorParser` (`twitter.json` sparse query) | **2,860 – 2,915 MB/s** (`Strict`) / **3,480 – 3,820 MB/s** (`Trusted`) |
-| `JsonParser.parse_padded[index_keys=False]` (`citm_catalog.json`) | **2,530 – 2,580 MB/s** (`Strict`) / **2,325 – 2,370 MB/s** (`Eager`) |
-| `JsonParser.parse_padded[index_keys=False]` (`twitter.json`) | **1,980 – 2,100 MB/s** (`Strict`) / **2,620 – 2,660 MB/s** (`Trusted`) |
-| `dom_read` (`wide_struct`, `Mode.eager` + `KeyIndex`) | **23,600 – 24,300 MB/s** |
+| `to_json(List[BenchItem])` (direct-to-`String` SIMD reflection serializer) | **2,876 – 2,922 MB/s** |
+| `to_json(List[WideItem])` (16-field struct serializer) | **2,620 – 2,952 MB/s** |
+| `doc.to_json()` (`twitter.json`, iterative DOM write) | **3,191 – 3,273 MB/s** (`Mode.strict`) / **2,488 – 2,535 MB/s** (`Mode.eager`) |
+| `from_json[List[BenchItem]]` (zero-tape direct reflection, in-order / reversed) | **1,248 – 1,314 MB/s** / **1,244 – 1,283 MB/s** |
+| `from_json[List[WideItemBorrowed]]` (zero-copy `StringSpan` struct fields) | **1,648 – 1,697 MB/s** |
+| `query_pointer` / `CursorParser` (`twitter.json` RFC 6901 pointer) | **2,834 – 2,842 MB/s** (`Mode.strict`) / **3,470 – 3,495 MB/s** (`Mode.trusted`) |
+| `open_cursor` / `CursorParser` (`twitter.json` sparse query) | **2,775 – 2,796 MB/s** (`Mode.strict`) / **3,285 – 3,445 MB/s** (`Mode.trusted`) |
+| `JsonParser.parse_padded[index_keys=False]` (`citm_catalog.json`) | **2,504 – 2,553 MB/s** (`Mode.strict`) / **2,769 – 2,820 MB/s** (`Mode.trusted`) / **2,278 – 2,325 MB/s** (`Mode.eager`) |
+| `JsonParser.parse_padded[index_keys=False]` (`twitter.json`) | **2,090 – 2,094 MB/s** (`Mode.strict`) / **2,789 – 2,809 MB/s** (`Mode.trusted`) |
+| `dom_read` (`wide_struct`, `Mode.eager` + WyHash `KeyIndex`) | **15,134 – 15,789 MB/s** |
 
 Run the built-in benchmark suite on your own hardware:
 

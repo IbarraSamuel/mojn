@@ -1,8 +1,8 @@
 # `mojn` Performance Analysis & State-of-the-Art Comparison
 
-> **Date:** December 2026  
-> **Hardware:** Apple M1 (8 cores, 8 GB unified memory, macOS ARM64 / NEON 128-bit)  
-> **Toolchains:** Mojo `1.3.0.dev2026120105` (AOT `mojo build`), Apple Clang `21.0.0` (`-O3 -mcpu=apple-m1 -std=c++23`), Rust `1.100.1` (`--release`, `-C target-cpu=native`), Python 3 stdlib  
+> **Date:** December 2026 *(refreshed December 18, 2026 on stable Mojo `1.3.0`)*  
+> **Hardware:** Apple M1 (8 cores, 8 GB unified memory, macOS 27.2.1 ARM64 / NEON 128-bit)  
+> **Toolchains:** Mojo `1.3.0` (`421b1046`, AOT `mojo build --Werror -O3`; historical Sections 1–10 originally measured on pre-release Mojo `1.3.0`), Apple Clang `21.0.0` (`-O3 -mcpu=apple-m1 -std=c++23`), Rust `1.100.1` (`--release`, `-C target-cpu=native`), Python 3 stdlib  
 
 ---
 
@@ -62,7 +62,7 @@ Values are single-core **MB/s** (higher is better; latency in parentheses).
 | **Python stdlib** | C/Py | `json.loads` | 143 *(2.88 ms)* | 166 *(2.05 ms)* | 316 *(1.51 ms)* | 288 *(2.19 ms)* | 299 *(5.77 ms)* | 87 *(25.77 ms)* |
 
 > **Note on apples-to-apples semantics:** `yyjson_read`, `simdjson::dom`, `sonic_rs::Value`, and `EmberJson::Document` all **decode numbers and unescape strings during parse**, making **`mojn[Mode.Eager]`** the true semantic equivalent (while `Mode.Strict` defers scalar decoding to read time).  
-> **Note on `EmberJson*`:** `EmberJson` (`bgreni/EmberJson`) targets Mojo 1.2 and currently fails to compile unchanged under Mojo 1.3 nightly (which removed `@__parameter` closures). Its official `bench_result.txt` numbers on Apple M3 Pro are shown in italics alongside conservative M1-normalized estimates (~0.71× M3 Pro single-core throughput).
+> **Note on `EmberJson*`:** `EmberJson` (`bgreni/EmberJson`) targets Mojo 1.2 and currently fails to compile unchanged under Mojo 1.3 (which removed `@__parameter` closures). Its official `bench_result.txt` numbers on Apple M3 Pro are shown in italics alongside conservative M1-normalized estimates (~0.71× M3 Pro single-core throughput).
 
 **Key takeaways:**
 - `mojn[Strict]` is **2.0×–3.6× faster than Rust `serde_json::Value`** and **~2× faster than `EmberJson::Value`**, proving the flat-tape architecture beats pointer-chasing DOM trees handily.
@@ -136,7 +136,7 @@ Values are single-core **MB/s** of generated UTF-8 JSON bytes.
 - **Other Mojo JSON libraries:**
   - **`EmberJson` (`bgreni/EmberJson`)**: Currently the performance leader in pure Mojo. It achieves **7.2–8.2 GB/s** Stage-1 SIMD structural indexing, **1.4–2.4 GB/s** `Document` tape parsing, **1.4–5.5 GB/s** reflection deserialization (with `Lazy` zero-copy skipping), **4–7 GB/s** RFC 6901 JSON Pointer sparse queries, and **1.0–3.1 GB/s** serialization (using a pure-Mojo port of **Teju Jaguá** float formatting, `_FlushingWriteBuffer`, and compile-time pre-quoted struct keys).
   - **`ehsanmok/json` & `mojo-json`**: `ehsanmok/json` explores SIMD/GPU-accelerated JSON workflows; `mojo-json` is a lightweight Python-compatible parser far slower than `mojn`.
-  - **`mojn`'s unique strengths vs `EmberJson`:** Native Mojo 1.3 nightly support, zero external dependencies (`EmberJson` depends on `EmberSerde`), rich built-in `@__annotation(json_attr....)` (`flatten`, tagged/adjacently-tagged/untagged `__union`, `OneOf`, `alias`, `default`), `comptime` JSON parsing, `mmap` file parsing, and adaptive `KeyIndex` O(1) object lookups.
+  - **`mojn`'s unique strengths vs `EmberJson`:** Native Mojo 1.3.0 support, zero external dependencies (`EmberJson` depends on `EmberSerde`), rich built-in `@__annotation(json_attr....)` (`flatten`, tagged/adjacently-tagged/untagged `union`, `OneOf`, `alias`, `default`), `comptime` JSON parsing, `mmap` file parsing, and adaptive `KeyIndex` O(1) object lookups.
 - **Other languages (published reference ranges on modern single cores):**
   - **Python (`orjson` / `msgspec`)**: `orjson` (Rust backend) hits ~400–900 MB/s `dumps` and ~350–650 MB/s `loads`; `msgspec.Struct` (C backend) hits ~800–1,400 MB/s typed decode. `mojn` already beats `orjson`/`msgspec` on raw DOM parsing, but currently trails **both** on struct serialization (`237 MB/s`) and `msgspec` on typed struct deserialization (`463 MB/s`).
   - **Go (`bytedance/sonic`)**: JIT + SIMD assembly reaches ~1.0–2.0 GB/s typed decode and ~1.5–2.5 GB/s encode (vs Go stdlib `encoding/json` at ~60–120 MB/s).
@@ -239,8 +239,8 @@ Below are the exact root causes across every subsystem, linked directly to `mojn
    - `parse_bool` calls `consume_literal("true")` then `consume_literal("false")`, calling `skip_ws()` **twice** on every `false`!
    - `parse_raw_string` calls `expect_byte('"')` (which calls `skip_ws()` + `peek()`), then `scan_string[True]`, then the caller calls `expect_byte(':')` (another `skip_ws()` + `peek()`), then the value parser calls `skip_ws()` again, then the loop calls `skip_ws()` + `peek()` for `,`/`}`.
 
-7. **Full tape fallback for `flatten`, `__union`, and `OneOf` ([direct.mojo:316-337](file:///Users/samuel/coding/mojo/mojn/src/types/direct.mojo#L316-L337), [direct.mojo:760-781](file:///Users/samuel/coding/mojo/mojn/src/types/direct.mojo#L760-L781))**
-   - Any struct with `flatten` or any `__union`/`OneOf` field scans the entire subtree with `skip_value()`, allocates a brand-new `parse_tape` + `KeyIndex` + `JsonDocument`, and runs `doc.take[T]()` — paying **two full parses + heap allocations** per instance.
+7. **Full tape fallback for `flatten`, `union`, and `OneOf` ([direct.mojo:316-337](file:///Users/samuel/coding/mojo/mojn/src/types/direct.mojo#L316-L337), [direct.mojo:760-781](file:///Users/samuel/coding/mojo/mojn/src/types/direct.mojo#L760-L781))**
+   - Any struct with `flatten` or any `union`/`OneOf` field scans the entire subtree with `skip_value()`, allocates a brand-new `parse_tape` + `KeyIndex` + `JsonDocument`, and runs `doc.take[T]()` — paying **two full parses + heap allocations** per instance.
 
 ---
 
@@ -324,7 +324,7 @@ These surgical fixes directly attack the largest measured bottlenecks with minim
 | **3.1** | **64-byte SIMD Stage-1 Structural Indexer** (`simdjson` / `EmberJson` style) | Process 64B chunks in parallel (NEON 4×16B on ARM64, AVX2 2×32B / AVX-512 on x86) with carryless-multiply (`pmull` / `pclmulqdq`) quote-interior masking, emitting `List[UInt32]` token offsets at **5–8 GB/s**. Stage 2 consumes token indices directly without touching whitespace or rescanning quotes. | `parse_json[Strict]` & `parse_json[Eager]` reach **1.8–3.2 GB/s** (matching `simdjson` & `yyjson`!) |
 | **3.2** | **On-Demand Cursor & JSON Pointer Fast-Skip API** (`doc_cursor`, `parse_pointer`) | Navigate Stage-1 structural index directly without materializing untouched subtrees (matching `simdjson::ondemand` & `EmberJson.parse_pointer`). | Sparse queries (`twitter.json` statuses) jump from **0.9 GB/s → 3.5–5.0+ GB/s** (**4×–5× faster**) |
 | **3.3** | **Zero-copy borrowed `StringSpan` fields in `from_json[T]`** | Allow target structs with `StringSpan[src.origin]` fields to borrow unescaped JSON strings directly with zero allocation (like `serde_json` `&'a str` / `Glaze` `std::string_view`). | Eliminates all string copies/allocations for unescaped strings on read-heavy APIs (**+20–50% on string-heavy structs**) |
-| **3.4** | **Direct streaming for `flatten` & internally/adjacently tagged `__union`** | Avoid the double-parse tape fallback in `direct.mojo:316` & `direct.mojo:760` (buffer only when tag appears after payload; stream directly when tag comes first). | **2×–3× faster** deserialization on polymorphic & flattened schemas |
+| **3.4** | **Direct streaming for `flatten` & internally/adjacently tagged `union`** | Avoid the double-parse tape fallback in `direct.mojo:316` & `direct.mojo:760` (buffer only when tag appears after payload; stream directly when tag comes first). | **2×–3× faster** deserialization on polymorphic & flattened schemas |
 
 ---
 
@@ -490,6 +490,58 @@ All recommended Group A (pure wins), Group B (reusable workspaces + 64B padded i
 - **Beats Rust `serde_json` by 2×–5×** and **Python `json` by 8×–25×** across the board!
 
 All **22 tests** across `test_parsing.mojo`, `test_views.mojo`, and `test_serde.mojo` pass with zero compiler warnings.
+
+---
+
+## 11. Stable Mojo `1.3.0` (`421b1046`) Benchmark Refresh (Apple M1, December 18, 2026)
+
+### Environment & Methodology
+
+- **Toolchain:** Stable **Mojo `1.3.0` (`421b1046`)** via `https://conda.modular.com/max/`, compiled AOT with `mojo build --Werror -O3 -I package`.
+- **Hardware:** Apple M1 (8 cores, 8 GB unified memory, macOS 27.2.1 ARM64 / NEON 128-bit), quiet single-core host.
+- **Protocol:** 3 independent quiet-host runs per suite after a P-core ramp + 10-iteration warmup (`std.benchmark.keep` preventing dead-code elimination; 30 timed iterations for < 1 MB corpora, 20 for `citm_catalog.json` / `canada.json`, 500 for post-parse `dom_read`).
+- **Corpora:** `bench_items.json` (412,781 B, exact `tests/bench_json.mojo` generator), `bench_items_ooo.json` (412,781 B, reversed keys), `wide_struct.json` (347,142 B, 1,000 × 16-field structs), `escaped_strings.json` (507,561 B, 2,000 heavily escaped objects), `twitter.json` (631,515 B, `simdjson` standard corpus), `citm_catalog.json` (1,727,204 B), and `canada.json` (2,251,060 B).
+- **Competitor baselines:** C/C++/Rust/Python competitor benchmark harnesses are not checked into this repository; competitor numbers below are carried forward from the same Apple M1 host measurements in Sections 3 and 10 for reference. Note also that `mojn` now includes `v0.3.0` web hardening (`ParseLimits` bounds checks in parsers/cursors and seeded WyHash + cold-path SipHash-1-3 HashDoS defense in `KeyIndex`).
+
+### Refreshed Mojo `1.3.0` (`421b1046`) Standings vs. Apple M1 Reference Baselines
+
+| Category / Benchmark | **`mojn` (Mojo `1.3.0` `421b1046`)** | `yyjson` (C) | `simdjson` (C++) | `Glaze` (C++23) | `sonic-rs` (Rust) | `EmberJson*` (Mojo 1.2) | `serde_json` (Rust) | Python `json` |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **`to_json` (`bench_items`, struct)** | **2,876 – 2,922 MB/s** *(steady-state; 2,481 cold run 1)* | 2,246 *(DOM)* | — | 1,538 | 1,084 | — | 780 | 109 |
+| **`to_json` (`wide_struct`, 16 fields)** | **2,620 – 2,952 MB/s** *(median 2,929)* | 2,857 *(DOM)* | — | 2,301 | 1,378 | — | 969 | 142 |
+| **`to_json` (`escaped_strings`, 508 KB)** | **1,597 – 1,726 MB/s** *(median 1,724)* | 2,644 *(DOM)* | — | 2,832 | 2,488 | — | 1,365 | 305 |
+| **`doc.to_json()` (`twitter.json`, DOM)** | **3,191 – 3,273** (`Mode.strict`) / **2,488 – 2,535** (`Mode.eager`) | 4,236 | — | — | 2,363 | ~1,330\* | 1,359 | 262 |
+| **`doc.to_json()` (`canada.json`, DOM)** | **1,703 – 1,708** (`Mode.strict`) / **751 – 792** (`Mode.eager`) | 1,104 | — | — | 735 | ~610\* | 781 | 48 |
+| **`from_json` (`bench_items`, in-order)** | **1,248 – 1,314** (own) / **1,300 – 1,322** (`StringSpan`) | — | 1,670 *(manual)* | 1,203 | 608 | — | 599 | 143 |
+| **`from_json` (`bench_items_ooo`, rev)** | **1,244 – 1,283 MB/s** *(median 1,261)* | — | — | 1,106 | 609 | — | 616 | — |
+| **`from_json` (`wide_struct`, 16 fields)** | **1,466 – 1,507** (own) / **1,648 – 1,697** (`StringSpan`) | — | — | 1,557 | 714 | — | 640 | 166 |
+| **`from_json` (`escaped_strings`, 508 KB)** | **500 – 508 MB/s** *(heavy escapes)* | — | — | 1,353 | 984 | — | 852 | 316 |
+| **DOM Parse (`twitter.json`, `parse_padded[index_keys=False]`)** | **2,090 – 2,094** (`Mode.strict`) / **2,789 – 2,809** (`Mode.trusted`) / **1,515 – 1,548** (`Mode.eager`) | 3,125 | 3,241 | — | 1,900 | ~1,000\* | 451 | 288 |
+| **DOM Parse (`citm_catalog`, `parse_padded[index_keys=False]`)** | **2,504 – 2,553** (`Mode.strict`) / **2,769 – 2,820** (`Mode.trusted`) / **2,278 – 2,325** (`Mode.eager`) | 3,447 | 3,648 | — | 2,350 | ~1,730\* | 625 | 299 |
+| **DOM Parse (`wide_struct`, `parse_padded[index_keys=False]`)** | **1,502 – 1,535** (`Mode.strict`) / **1,554 – 1,581** (`Mode.trusted`) / **1,190 – 1,260** (`Mode.eager`) | 2,065 | 1,845 | — | 1,588 | — | 268 | 166 |
+| **DOM Parse (`escaped_strings`, `parse_padded[index_keys=False]`)** | **937 – 945** (`Mode.strict`) / **2,136 – 2,186** (`Mode.trusted`) / **610 – 615** (`Mode.eager`) | 2,346 | 2,182 | — | 1,122 | — | 595 | 316 |
+| **DOM Parse (`canada.json`, `parse_padded[index_keys=False]`)** | **970 – 985** (`Mode.strict`) / **1,017 – 1,038** (`Mode.trusted`) / **651 – 663** (`Mode.eager`) | 1,357 | 1,127 | — | 1,125 | ~715\* | 410 | 87 |
+| **Sparse Query (`twitter` `statuses` via `CursorParser.open_padded`)** | **2,775 – 2,796** (`Mode.strict`) / **3,285 – 3,445** (`Mode.trusted`) | — | 4,751 | — | — | — | — | — |
+| **JSON Pointer (`twitter` `/statuses/99/user/screen_name`)** | **2,834 – 2,842** (`Mode.strict`) / **3,470 – 3,495** (`Mode.trusted`) | — | — | — | — | ~2,850\* | — | — |
+| **Post-Parse DOM Read (`wide_struct`, `Mode.eager` + WyHash `KeyIndex`)** | **15,134 – 15,789 MB/s** *(0.022–0.023 ms)* | — | — | — | — | — | — | — |
+
+### Built-In Benchmark Suite (`pixi run bench` / `tests/bench_json.mojo`)
+
+3 warmed runs on `bench_items.json` (412,781 B, 5,000 objects, default `index_keys=True`, unpadded `String` input, `mojo build --Werror -O3`):
+
+| Workload (`tests/bench_json.mojo`) | Run 1 | Run 2 | Run 3 | Median |
+| :--- | ---: | ---: | ---: | ---: |
+| `parse_json[Mode.strict]` | 938 MB/s | 942 MB/s | 936 MB/s | **938 MB/s** |
+| `parse_json[Mode.trusted]` | 979 MB/s | 975 MB/s | 980 MB/s | **979 MB/s** |
+| `parse_json[Mode.eager]` | 827 MB/s | 832 MB/s | 833 MB/s | **832 MB/s** |
+| `from_json[List[BenchItem]]` | 1,306 MB/s | 1,307 MB/s | 1,307 MB/s | **1,307 MB/s** |
+| `tape + take[List[BenchItem]]` | 568 MB/s | 560 MB/s | 568 MB/s | **568 MB/s** |
+| `to_json(List[BenchItem])` | 2,904 MB/s | 2,908 MB/s | 2,922 MB/s | **2,908 MB/s** |
+
+### Key Takeaways on Stable Mojo `1.3.0` (`421b1046`)
+
+- **Faster reflection serde & trusted DOM parsing:** `to_json(List[BenchItem])` reached **2,876–2,922 MB/s** (up from 2,753–2,853 MB/s), `to_json(List[WideItem])` reached **2,929–2,952 MB/s** steady-state, `from_json(bench_items_ooo)` jumped to **1,244–1,283 MB/s** (up from 1,136–1,166 MB/s), `from_json(wide_struct, StringSpan)` reached **1,648–1,697 MB/s** (up from 1,593 MB/s), and `parse_padded[Mode.trusted, index_keys=False]` reached **2,809 MB/s** on `twitter.json`, **2,820 MB/s** on `citm_catalog.json`, and **1,038 MB/s** on `canada.json`.
+- **Hardened lookups & cursors remain multi-GB/s:** Even with `v0.3.0` `ParseLimits` enforcement and seeded WyHash / cold-path SipHash-1-3 `KeyIndex` HashDoS defense active by default, `CursorParser` sustains **2.8–3.5 GB/s** on `twitter.json` and `Mode.eager` + `KeyIndex` DOM reads sustain **15.1–15.8 GB/s**.
 
 
 
