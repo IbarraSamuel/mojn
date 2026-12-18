@@ -12,6 +12,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Stabilized `enum`/`union` & Mojo `1.3.0` Compatibility:** Migrated all library, test, and documentation declarations to stabilized `enum`/`union` syntax, updated `KGENString` enum case-name conversion and test interior-origin helpers (`--Werror` clean), and updated `src/_compat/` (`EnumLike` from `std.builtin._enum`, `MutUnsafeUntrackedOrigin` and `kgen_pointer=` in `_hash_seed_slot`).
 - **Refreshed Benchmarks & Docs:** Updated `README.md` and `comparisson.md` with fresh quiet-host Apple M1 single-core benchmark measurements on stable Mojo `1.3.0` (`421b1046`).
 
+### Fixed
+- **Thread-Scoped `test_alloc_spy` Assertions:** Asserted thread-local `spy.thread_count() == 0` across steady-state single-threaded zero-allocation tests (and both `spy.count() >= 1` and `spy.thread_count() >= 1` in the sanity check) to avoid intermittent CI flakes from off-thread Mojo runtime startup allocations.
+
 ## [0.3.1] - 2026-12-11
 
 ### Added

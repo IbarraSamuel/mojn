@@ -137,8 +137,10 @@ def test_alloc_spy_sanity_detects_real_alloc() raises:
     var probe = List[Byte](capacity=256)
     probe.append(Byte(1))
     var count = spy.count()
+    var thread_count = spy.thread_count()
     _ = probe^
     assert_true(count >= 1)
+    assert_true(thread_count >= 1)
 
 
 def test_alloc_spy_zero_write_json_to_sink() raises:
@@ -172,14 +174,15 @@ def test_alloc_spy_zero_write_json_to_sink() raises:
         sink.clear()
         write_json_to_sink(resp, sink)
         total_bytes += sink.byte_len()
-    var allocs = spy.count()
+    # Measure thread-scoped allocations: `mojn` is single-threaded, whereas
+    # background Mojo runtime startup threads can allocate off-thread across
+    # `spy.reset()`.
     var thread_allocs = spy.thread_count()
     _ = sink^
     _ = resp^
-    if allocs != 0 or thread_allocs != 0:
+    if thread_allocs != 0:
         spy.dump_recent()
     assert_true(total_bytes > 0)
-    assert_equal(allocs, UInt64(0))
     assert_equal(thread_allocs, UInt64(0))
 
 
@@ -205,14 +208,12 @@ def test_alloc_spy_zero_dom_write_to_sink() raises:
         sink.clear()
         doc.write_to_sink(sink)
         total_bytes += sink.byte_len()
-    var allocs = spy.count()
     var thread_allocs = spy.thread_count()
     _ = sink^
     _ = doc^
-    if allocs != 0 or thread_allocs != 0:
+    if thread_allocs != 0:
         spy.dump_recent()
     assert_equal(total_bytes, 100 * len(payload.as_bytes()))
-    assert_equal(allocs, UInt64(0))
     assert_equal(thread_allocs, UInt64(0))
 
 
@@ -247,13 +248,11 @@ def test_alloc_spy_zero_from_json_and_deep_skip() raises:
             raw_bytes, limits=limits
         )
         sum_ids += req.id + Int64(req.counts[3])
-    var allocs = spy.count()
     var thread_allocs = spy.thread_count()
     _ = raw^
-    if allocs != 0 or thread_allocs != 0:
+    if thread_allocs != 0:
         spy.dump_recent()
     assert_equal(sum_ids, Int64(100 * 82))
-    assert_equal(allocs, UInt64(0))
     assert_equal(thread_allocs, UInt64(0))
 
 
@@ -289,14 +288,12 @@ def test_alloc_spy_zero_reused_cursor_parser() raises:
         assert_true(cur2.at_index(0))
         assert_true(cur2.find_field("id"))
         total_len += Int(cur2.read_int64())
-    var allocs = spy.count()
     var thread_allocs = spy.thread_count()
     _ = parser^
     _ = payload^
-    if allocs != 0 or thread_allocs != 0:
+    if thread_allocs != 0:
         spy.dump_recent()
     assert_equal(total_len, 100 * (6 + 10))
-    assert_equal(allocs, UInt64(0))
     assert_equal(thread_allocs, UInt64(0))
 
 
@@ -322,13 +319,11 @@ def test_alloc_spy_zero_write_json_schema() raises:
         sink.clear()
         write_json_schema[_ZeroAllocTree](sink)
         total_bytes += sink.byte_len()
-    var allocs = spy.count()
     var thread_allocs = spy.thread_count()
     _ = sink^
-    if allocs != 0 or thread_allocs != 0:
+    if thread_allocs != 0:
         spy.dump_recent()
     assert_true(total_bytes > 0)
-    assert_equal(allocs, UInt64(0))
     assert_equal(thread_allocs, UInt64(0))
 
 
