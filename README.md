@@ -16,7 +16,7 @@ Fast, RFC 8259 compliant JSON parser, zero-copy views, and compile-time reflecti
 
 ```toml
 [workspace]
-channels = ["https://conda.modular.com/max/", "https://prefix.dev/mojo-forge", "conda-forge"]
+channels = ["https://prefix.dev/max", "https://prefix.dev/mojo-forge", "https://prefix.dev/conda-forge"]
 platforms = ["osx-arm64", "linux-64", "linux-aarch64"]
 
 [dependencies]
@@ -29,7 +29,7 @@ pixi install
 pixi run mojo run your_app.mojo
 ```
 
-Need a Git dependency, local path dependency, or manual `.mojoc` build? See [docs/REFERENCE.md#installation](docs/REFERENCE.md#installation).
+Need a local path dependency or manual `.mojoc` build? See [docs/REFERENCE.md#installation](docs/REFERENCE.md#installation).
 
 ### Python
 

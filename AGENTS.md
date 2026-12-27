@@ -10,7 +10,7 @@ Canonical instructions for coding agents contributing to the `mojn` repository.
 ## Project Overview & Toolchain
 
 - **Version**: `1.3.0` (Mojo & Python packages released in lockstep)
-- **Mojo toolchain**: `mojo ==1.3.0` / `mojo-compiler ==1.3.0` via Pixi (`https://conda.modular.com/max/` and `conda-forge`)
+- **Mojo toolchain**: `mojo ==1.3.0` / `mojo-compiler ==1.3.0` via Pixi (`https://prefix.dev/max` and `https://prefix.dev/conda-forge`)
 - **Python toolchain**: Python `>=3.13` (CI matrix: `3.13`, `3.14`), managed with `uv` and built via Hatchling (`hatch_build.py`)
 - **Platforms**: `osx-arm64`, `linux-64`, `linux-aarch64`
 - **Packaging**:
