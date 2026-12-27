@@ -497,7 +497,7 @@ All **22 tests** across `test_parsing.mojo`, `test_views.mojo`, and `test_serde.
 
 ### Environment & Methodology
 
-- **Toolchain:** Stable **Mojo `1.3.0` (`421b1046`)** via `https://conda.modular.com/max/`, compiled AOT with `mojo build --Werror -O3 -I package`.
+- **Toolchain:** Stable **Mojo `1.3.0` (`421b1046`)** via `https://prefix.dev/max`, compiled AOT with `mojo build --Werror -O3 -I package`.
 - **Hardware:** Apple M1 (8 cores, 8 GB unified memory, macOS 27.2.1 ARM64 / NEON 128-bit), quiet single-core host.
 - **Protocol:** 3 independent quiet-host runs per suite after a P-core ramp + 10-iteration warmup (`std.benchmark.keep` preventing dead-code elimination; 30 timed iterations for < 1 MB corpora, 20 for `citm_catalog.json` / `canada.json`, 500 for post-parse `dom_read`).
 - **Corpora:** `bench_items.json` (412,781 B, exact `tests/bench_json.mojo` generator), `bench_items_ooo.json` (412,781 B, reversed keys), `wide_struct.json` (347,142 B, 1,000 × 16-field structs), `escaped_strings.json` (507,561 B, 2,000 heavily escaped objects), `twitter.json` (631,515 B, `simdjson` standard corpus), `citm_catalog.json` (1,727,204 B), and `canada.json` (2,251,060 B).

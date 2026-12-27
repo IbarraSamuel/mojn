@@ -71,7 +71,7 @@ Prebuilt `.conda` packages containing `lib/mojo/mojn.mojoc` are published to `ht
 
 ```toml
 [workspace]
-channels = ["https://conda.modular.com/max/", "https://prefix.dev/mojo-forge", "conda-forge"]
+channels = ["https://prefix.dev/max", "https://prefix.dev/mojo-forge", "https://prefix.dev/conda-forge"]
 platforms = ["osx-arm64", "linux-64", "linux-aarch64"]
 
 [dependencies]
