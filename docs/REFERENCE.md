@@ -13,7 +13,6 @@ Complete technical reference, examples, API tables, benchmarks, and development 
 - [Installation](#installation)
   - [Requirements](#requirements)
   - [Mojo via Pixi (`prefix.dev/mojo-forge`)](#mojo-via-pixi-prefixdevmojo-forge)
-  - [Mojo via Pixi Git Dependency](#mojo-via-pixi-git-dependency)
   - [Mojo via Local Path Dependency](#mojo-via-local-path-dependency)
   - [Manual `.mojoc` Precompilation](#manual-mojoc-precompilation)
   - [Python Package](#python-package-install)
@@ -83,21 +82,6 @@ mojn = ">=1.3.0"
 ```bash
 pixi install
 pixi run mojo run your_app.mojo
-```
-
-### Mojo via Pixi Git Dependency
-
-`mojn` builds cleanly as a Mojo-only package using `pixi-build-mojo` (`>=0.3.0,<1`, `format = "precompiled"`, `--Werror`) with zero Python runtime dependencies:
-
-```toml
-[workspace]
-channels = ["https://conda.modular.com/max/", "conda-forge"]
-platforms = ["osx-arm64", "linux-64", "linux-aarch64"]
-preview = ["pixi-build"]
-
-[dependencies]
-mojo = "==1.3.0"
-mojn = { git = "https://github.com/IbarraSamuel/mojn.git", branch = "main" }
 ```
 
 ### Mojo via Local Path Dependency

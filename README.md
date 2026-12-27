@@ -29,7 +29,7 @@ pixi install
 pixi run mojo run your_app.mojo
 ```
 
-Need a Git dependency, local path dependency, or manual `.mojoc` build? See [docs/REFERENCE.md#installation](docs/REFERENCE.md#installation).
+Need a local path dependency or manual `.mojoc` build? See [docs/REFERENCE.md#installation](docs/REFERENCE.md#installation).
 
 ### Python
 
