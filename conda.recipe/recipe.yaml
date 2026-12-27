@@ -1,5 +1,5 @@
 context:
-  version: "1.3.0"
+  version: "1.3.1"
 
 package:
   name: mojn
@@ -42,6 +42,16 @@ about:
   license: MIT
   license_file: LICENSE
   summary: Fast, RFC 8259 compliant flat-tape JSON parser, zero-copy view, and reflection serde library for Mojo.
+  description: |
+    **mojn** is a high-speed, RFC 8259 compliant JSON parser, zero-copy document viewer, and compile-time reflection serde library for Mojo. It turns JSON handling from a verbose, error-prone chore into clean, type-safe code—without sacrificing raw SIMD performance.
+
+    ### Key Strengths
+    - **SIMD speed with strict compliance:** Uses 64-byte SIMD structural indexing with full RFC 8259 and UTF-8 validation, plus configurable `ParseLimits` to safely handle untrusted inputs.
+    - **Zero-boilerplate struct serde:** Decode JSON straight into Mojo structs with `from_json[T]` and serialize back with `to_json(val)` using compile-time reflection, field annotations, enums/unions, and custom codecs.
+    - **Read JSON your way:** Choose lazy zero-copy views, owned eager documents, an on-demand cursor with RFC 6901 JSON Pointers, memory-mapped files, or `comptime` JSON parsing.
+    - **Built-in JSON Schema & OpenAPI 3.1:** Emit JSON Schema Draft 2020-12 and OpenAPI 3.1 definitions directly from Mojo structs and inspect schema metadata via `mojn.meta`.
+
+    Also available on PyPI (`pip install mojn`) as a GIL-released, drop-in Python `json` accelerator.
 
 extra:
   maintainers:
