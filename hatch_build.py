@@ -173,7 +173,7 @@ class CustomBuildHook(BuildHookInterface[BuilderConfig]):
         build_data["pure_python"] = False
 
         project_root = Path(self.root)
-        src_dir = project_root / "src"
+        src_dir = project_root / "src" / "mojn"
         entry = project_root / "python" / "interop" / "entry.mojo"
 
         if not src_dir.is_dir():

@@ -911,7 +911,7 @@ pixi run test-sanitizers-tsan
 
 # Specialized verification gates
 pixi run test-alloc-spy      # Enforces alloc_spy == 0 (thread-scoped) on hot paths
-pixi run test-compat-audit   # Verifies private Mojo hooks stay inside src/_compat/
+pixi run test-compat-audit   # Verifies private Mojo hooks stay inside src/mojn/_compat/
 pixi run test-mojoc          # Standalone consumer test against package/mojn.mojoc
 pixi run test-asan           # AddressSanitizer / LeakSanitizer across Mojo suites
 pixi run test-tsan           # ThreadSanitizer multi-threaded suite
@@ -920,7 +920,7 @@ pixi run test-pixi-build     # Standalone `pixi build` + clean consumer install
 # Build, benchmark, and format
 pixi run precompile          # Produces package/mojn.mojoc (--Werror)
 pixi run bench               # Single-core throughput benchmarks
-pixi run format              # Formats src/, tests/, python/interop/
+pixi run format              # Formats src/mojn/, tests/, python/interop/
 ```
 
 Python builds and tests use `uv` (matching [.github/workflows/ci.yml](../.github/workflows/ci.yml)):

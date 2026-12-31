@@ -1,13 +1,13 @@
 [workspace]
 name = "mojn"
-version = "1.3.1"
+version = "1.3.2"
 channels = ["https://conda.modular.com/max/", "conda-forge"]
 platforms = ["osx-arm64", "linux-64", "linux-aarch64"]
 preview = ["pixi-build"]
 
 [package]
 name = "mojn"
-version = "1.3.1"
+version = "1.3.2"
 description = "Fast, RFC 8259 compliant flat-tape JSON parser, zero-copy view, and reflection serde library for Mojo."
 license = "MIT"
 license-file = "LICENSE"
@@ -20,7 +20,7 @@ backend = { name = "pixi-build-mojo", version = ">=0.3.0,<1" }
 
 [package.build.config.pkg]
 name = "mojn"
-path = "src"
+path = "src/mojn"
 format = "precompiled"
 extra-args = ["--Werror"]
 
@@ -31,8 +31,8 @@ mojo-compiler = "==1.3.0"
 mojo = "==1.3.0"
 
 [tasks]
-precompile = "mkdir -p package && mojo precompile --Werror src/ -o package/mojn.mojoc"
-format = "mojo format src/ tests/ python/interop/"
+precompile = "mkdir -p package && mojo precompile --Werror src/mojn/ -o package/mojn.mojoc"
+format = "mojo format src/mojn/ tests/ python/interop/"
 
 build-alloc-spy = "sh -c 'set -e; if [ \"$(uname -s)\" = \"Darwin\" ]; then clang -O2 -Wall -Wextra -Werror -shared -undefined dynamic_lookup tests/support/alloc_spy.c -o /tmp/libmojn_alloc_spy.dylib; else clang -O2 -Wall -Wextra -Werror -shared -fPIC tests/support/alloc_spy.c -o /tmp/libmojn_alloc_spy.so -ldl; fi'"
 
@@ -52,7 +52,7 @@ pat = re.compile(
     r"(^\\s*from\\s+std\\.builtin\\b|^\\s*from\\s+std\\.sys\\._|\\b_libc_errno\\b|\\b_get_raw_fd\\b|\\b_has_feature\\b|\\b_dynamic_shuffle\\b|\\b_to_decimal\\b|\\b_dragonbox_cache\\b)"
 )
 hits = []
-for p in sorted(pathlib.Path("src").rglob("*.mojo")):
+for p in sorted(pathlib.Path("src/mojn").rglob("*.mojo")):
     if "_compat" in p.parts:
         continue
     in_doc = False
@@ -72,10 +72,10 @@ for p in sorted(pathlib.Path("src").rglob("*.mojo")):
         if pat.search(line):
             hits.append(f"{p}:{lineno}: {line}")
 if hits:
-    print("ERROR: Private Mojo compiler/stdlib hook leaked outside src/_compat/:", file=sys.stderr)
+    print("ERROR: Private Mojo compiler/stdlib hook leaked outside src/mojn/_compat/:", file=sys.stderr)
     print("\\n".join(hits), file=sys.stderr)
     sys.exit(1)
-print("OK: All private Mojo hooks are isolated inside src/_compat/.")
+print("OK: All private Mojo hooks are isolated inside src/mojn/_compat/.")
 PY
 '"""
 
