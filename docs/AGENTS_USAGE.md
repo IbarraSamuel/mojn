@@ -326,7 +326,7 @@ def inspect_type[T: AnyType]() -> Bool:
 | 7 | Calling `parse_json_file` on async reactor or P-core worker threads | It performs blocking POSIX `open`/`mmap`/`munmap`; restrict to CLI/batch or offload |
 | 8 | Returning `JsonDocument[Mode.strict]` after dropping its source `String` | `Mode.strict` and `Mode.trusted` borrow the source buffer. Use `Mode.eager` for owned documents |
 | 9 | Assuming `write_json_schema` writes partial output when `max_depth` is hit | It runs an upfront cycle/depth scan and writes **0 bytes** on `JsonErrorKind.max_depth` |
-| 10 | Assuming `ParseLimits` has extra fields beyond its 4 real ones | Only `max_depth`, `max_bytes`, `max_nodes`, and `hash_seed` exist (`src/limits.mojo`) |
+| 10 | Assuming `ParseLimits` has extra fields beyond its 4 real ones | Only `max_depth`, `max_bytes`, `max_nodes`, and `hash_seed` exist (`src/mojn/limits.mojo`) |
 
 ---
 

@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.3.2] - 2026-12-31
+
+### Changed
+- **Package Source Layout (`src/` → `src/mojn/`):** Moved all Mojo library sources from `src/` into `src/mojn/` and updated `pixi.toml`, `hatch_build.py`, `conda.recipe/recipe.yaml`, `test-compat-audit`, and contributor/reference docs accordingly. This resolves a Mojo compiler/package collision when two `.mojoc` packages are precompiled from the same source directory name (`src/`) and define `enum`/`union`/struct types with identical names (e.g., `Mode`, `Result`, `Kind`, `KindTag`, `CaseStyle`, `OneOf`). Giving `mojn` a unique `src/mojn/` directory/module root allows it to be imported safely alongside other `.mojoc` packages.
+- **Version Bump:** Bumped Mojo and Python package versions from `1.3.1` to `1.3.2` across `pixi.toml`, `pyproject.toml`, `conda.recipe/recipe.yaml`, and `python/mojn/__init__.py`.
+
+## [1.3.0] - 2026-12-24
+
 ### Changed
 - **Mojo `1.3.0` (`421b1046`) Upgrade:** Switched Pixi packaging to the stable `https://conda.modular.com/max/` channel, pinned `mojo` and `mojo-compiler` to `==1.3.0` across `pixi.toml`, `test-pixi-build`, and `pixi.lock`, and switched Python/uv packaging (`pyproject.toml`, `uv.lock`) and GitHub Actions CI/release workflows to stable PyPI `mojo`/`mojo-compiler==1.3.0` wheels.
 - **Stabilized `enum`/`union` & Mojo `1.3.0` Compatibility:** Migrated all library, test, and documentation declarations to stabilized `enum`/`union` syntax, updated `KGENString` enum case-name conversion and test interior-origin helpers (`--Werror` clean), and updated `src/_compat/` (`EnumLike` from `std.builtin._enum`, `MutUnsafeUntrackedOrigin` and `kgen_pointer=` in `_hash_seed_slot`).

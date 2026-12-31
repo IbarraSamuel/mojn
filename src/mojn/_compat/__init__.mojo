@@ -1,7 +1,7 @@
 """Isolated Mojo 1.3 compiler and stdlib compatibility layer for `mojn`.
 
 Every private Mojo compiler/stdlib hook used by `mojn` is centralized in this
-module so toolchain upgrades require patching only `src/_compat/`.
+module so toolchain upgrades require patching only `src/mojn/_compat/`.
 """
 
 from std.atomic import Atomic
